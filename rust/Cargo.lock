@@ -1199,7 +1199,6 @@ dependencies = [
 [[package]]
 name = "fips-host"
 version = "0.0.1"
-source = "git+https://github.com/Origami74/myco.git?branch=test%2Ffips-host-all#9b364ea10256b6c476fed9afb9bafe3eb4a5020f"
 dependencies = [
  "fips-mesh",
  "libc",

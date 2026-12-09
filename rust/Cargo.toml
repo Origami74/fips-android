@@ -1,3 +1,22 @@
+[workspace]
+# fips-host: hosting a FIPS node in an app (copied from Myco, see its
+# Cargo.toml). The app crate is the workspace root.
+members = ["fips-host"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# fips from upstream; Cargo.lock pins the commit. default-features = false
+# drops the desktop-only system TUN: the node's packets stay in the app.
+fips = { package = "fips-mesh", git = "https://github.com/jmcorgan/fips.git", branch = "feat/usb-transport", default-features = false }
+serde_json = "1"
+smoltcp = { version = "0.14", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros", "fs"] }
+tracing = "0.1"
+
 [package]
 name = "fips-android"
 version = "0.1.0"
@@ -11,24 +30,19 @@ name = "fips_android"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# fips from upstream, the same source and branch fips-host builds against, so
-# Cargo resolves one fips for both. Cargo.lock pins the commit.
-# default-features = false drops the desktop-only system TUN: the node's
-# packets stay in the app (app-owned TUN).
-fips = { package = "fips-mesh", git = "https://github.com/jmcorgan/fips.git", branch = "feat/usb-transport", default-features = false }
+fips = { workspace = true }
 # Hosting a node in an app: lifecycle, netstack, control client, node sharing.
-# From Myco until it moves into the fips workspace.
-fips-host = { git = "https://github.com/Origami74/myco.git", branch = "test/fips-host-all" }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
-tracing = "0.1"
-serde_json = "1"
+fips-host = { path = "fips-host" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+serde_json = { workspace = true }
 anyhow = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 # The USB host role: with a phone plugged into this one, the node switches it
 # into accessory mode and links with it.
-fips = { package = "fips-mesh", git = "https://github.com/jmcorgan/fips.git", branch = "feat/usb-transport", default-features = false, features = ["usb-host"] }
+fips = { workspace = true, features = ["usb-host"] }
 # tracing (ours and fips's) to logcat: `adb logcat -s fips`.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 paranoid-android = "0.2"
