@@ -1,0 +1,43 @@
+[package]
+name = "fips-android"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The native core of FIPS for Android: one FIPS node on the phone, shared with other apps"
+
+[lib]
+# libfips_android.so for the app; rlib for host tests and examples.
+name = "fips_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# fips from upstream, the same source and branch fips-host builds against, so
+# Cargo resolves one fips for both. Cargo.lock pins the commit.
+# default-features = false drops the desktop-only system TUN: the node's
+# packets stay in the app (app-owned TUN).
+fips = { package = "fips-mesh", git = "https://github.com/jmcorgan/fips.git", branch = "feat/usb-transport", default-features = false }
+# Hosting a node in an app: lifecycle, netstack, control client, node sharing.
+# From Myco until it moves into the fips workspace.
+fips-host = { git = "https://github.com/Origami74/myco.git", branch = "test/fips-host-all" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+tracing = "0.1"
+serde_json = "1"
+anyhow = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+# The USB host role: with a phone plugged into this one, the node switches it
+# into accessory mode and links with it.
+fips = { package = "fips-mesh", git = "https://github.com/jmcorgan/fips.git", branch = "feat/usb-transport", default-features = false, features = ["usb-host"] }
+# tracing (ours and fips's) to logcat: `adb logcat -s fips`.
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+paranoid-android = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+# Smaller .so; panics still unwind so a JNI call can catch them.
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

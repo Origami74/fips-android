@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FIPS</string>
+    <string name="perm_use_node_label">use this phone\'s FIPS node</string>
+    <string name="perm_use_node_description">Reach the FIPS mesh through the FIPS app\'s node, as this phone.</string>
+    <string name="channel_node">Mesh node</string>
+</resources>

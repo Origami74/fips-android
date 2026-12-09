@@ -1,0 +1,76 @@
+package org.fips.node
+
+import android.content.Context
+import android.content.Intent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.fips.node.service.NodeService
+
+/**
+ * The app's view of the node: the switch and the status.
+ *
+ * The switch is remembered, so the node comes back after the app process is
+ * restarted. The status is read from the core every second while anything
+ * collects [status]; reading never waits on the node.
+ */
+object Node {
+    private const val PREFS = "fips"
+    private const val KEY_ON = "node_on"
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val _status = MutableStateFlow(NodeStatus())
+    val status: StateFlow<NodeStatus> = _status.asStateFlow()
+
+    /** Set when the core could not be set up; the UI shows it. */
+    @Volatile
+    var setupError: String? = null
+
+    init {
+        scope.launch {
+            while (isActive) {
+                if (_status.subscriptionCount.value > 0) refresh()
+                delay(1_000)
+            }
+        }
+    }
+
+    /** Read the status now. */
+    fun refresh() {
+        if (setupError != null) {
+            _status.value = NodeStatus(error = setupError)
+            return
+        }
+        _status.value = NodeStatus.parse(FipsNative.status())
+    }
+
+    fun wantedOn(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ON, false)
+
+    /** Turn the node on or off: the foreground service runs it. */
+    fun set(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_ON, on).apply()
+        val intent = Intent(context, NodeService::class.java)
+        if (on) {
+            context.startForegroundService(intent.setAction(NodeService.ACTION_START))
+        } else {
+            context.startService(intent.setAction(NodeService.ACTION_STOP))
+        }
+        refresh()
+    }
+
+    /** Stop and start the node again (it must be wanted on). */
+    fun restart(context: Context) {
+        if (!wantedOn(context)) return
+        context.startForegroundService(
+            Intent(context, NodeService::class.java).setAction(NodeService.ACTION_RESTART),
+        )
+        refresh()
+    }
+}

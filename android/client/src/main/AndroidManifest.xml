@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Using another app's FIPS node. Only the node app defines this
+         permission: two apps defining it with different signing keys cannot
+         both be installed. -->
+    <uses-permission android:name="org.fips.permission.USE_NODE" />
+
+    <!-- Android 11+ package visibility: lets this app see the node app's
+         service. -->
+    <queries>
+        <intent>
+            <action android:name="org.fips.NODE" />
+        </intent>
+    </queries>
+</manifest>

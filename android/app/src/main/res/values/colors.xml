@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- fips.network navy: the page, and behind the launcher icon. -->
+    <color name="page">#0D1117</color>
+    <color name="icon_navy">#020D1E</color>
+    <color name="cyan">#5AB7E0</color>
+</resources>

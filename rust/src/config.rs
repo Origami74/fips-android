@@ -1,0 +1,259 @@
+//! The node's config, and the peers the user added by hand.
+//!
+//! Two UDP lanes, as in Myco:
+//!
+//! - **`udp/lan`** on [`LAN_PORT`], for neighbours on the same Wi-Fi. They
+//!   find each other by mDNS (`_fips._udp`), which the app runs, and the app
+//!   hands each one to the node as a `udp/lan` peer ([`crate::peers`]).
+//! - **`udp/public`**, outbound only, on an ephemeral port: for peers on the
+//!   internet the user added. A phone is never dialled from the internet, so
+//!   it accepts no handshakes there.
+//! - **`udp/aware0`…`aware3`**, the Wi-Fi Aware lane's data paths.
+//!
+//! On Android also BLE and USB. Every transport is configured whether or not
+//! its switch is on: the switches start and stop the app's radios (which find
+//! peers and hand them over), never the node's transport set. So flipping one
+//! never restarts the node or drops the links on the others.
+//!
+//! No system TUN, the `.fips` responder on port 0 and the control socket in
+//! app storage come from [`fips_host::node::prepare`].
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+
+use serde_json::{json, Value};
+
+/// The LAN lane's instance name and port. The port is fixed so the mDNS
+/// advert can name it before the node binds it; 4871 is Myco's, so a phone
+/// running either speaks the same LAN lane.
+pub const LAN_INSTANCE: &str = "lan";
+pub const LAN_PORT: u16 = 4871;
+/// The internet lane's instance name.
+pub const PUBLIC_INSTANCE: &str = "public";
+/// The Wi-Fi Aware lane: one UDP instance per concurrent data path, since a
+/// socket can be pinned to only one NDP network. Slot `i` binds
+/// `AWARE_BASE_PORT + i` (4872–4875), as in Myco, so the two apps interoperate.
+pub const AWARE_INSTANCES: [&str; 4] = ["aware0", "aware1", "aware2", "aware3"];
+pub const AWARE_BASE_PORT: u16 = 4872;
+
+const PEERS_FILE: &str = "peers.json";
+
+/// A peer the user added: its npub and one `host:port`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedPeer {
+    pub npub: String,
+    pub addr: String,
+}
+
+impl SavedPeer {
+    /// The lane a dial to this address goes out on: the LAN lane for
+    /// link-local and private addresses, the internet lane for the rest
+    /// (and for host names, which are resolved on the internet).
+    pub fn transport(&self) -> String {
+        lane_for(&self.addr)
+    }
+}
+
+/// `udp/lan` or `udp/public`, for a `host:port`.
+pub fn lane_for(addr: &str) -> String {
+    let local = match addr.parse::<SocketAddr>() {
+        Ok(sa) => is_local(sa.ip()),
+        // "[fe80::1%wlan0]:4871" does not parse as a SocketAddr.
+        Err(_) => addr.starts_with("[fe80:") || addr.starts_with("[FE80:"),
+    };
+    let instance = if local { LAN_INSTANCE } else { PUBLIC_INSTANCE };
+    format!("udp/{instance}")
+}
+
+fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            (first & 0xffc0) == 0xfe80 || (first & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// Check a peer the user typed: an npub and a `host:port`.
+pub fn check_peer(npub: &str, addr: &str) -> Result<SavedPeer, String> {
+    let npub = npub.trim().to_lowercase();
+    let addr = addr.trim().to_string();
+    if fips_host::LocalIdentity::from_npub(&npub).is_none() {
+        return Err("not an npub".into());
+    }
+    let port_ok = addr
+        .rsplit_once(':')
+        .and_then(|(host, port)| (!host.is_empty()).then_some(port))
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0);
+    if !port_ok {
+        return Err("the address needs a host and a port, like 203.0.113.7:2121".into());
+    }
+    Ok(SavedPeer { npub, addr })
+}
+
+/// The peers the user added, in the order added.
+pub fn load_peers(data_dir: &Path) -> Vec<SavedPeer> {
+    let Ok(text) = std::fs::read_to_string(data_dir.join(PEERS_FILE)) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&text) else {
+        tracing::warn!("peers.json is unreadable; starting with no saved peers");
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            Some(SavedPeer {
+                npub: row.get("npub")?.as_str()?.to_string(),
+                addr: row.get("addr")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Store the peers, replacing the file atomically.
+pub fn save_peers(data_dir: &Path, peers: &[SavedPeer]) -> std::io::Result<()> {
+    let rows: Vec<Value> = peers
+        .iter()
+        .map(|p| json!({"npub": p.npub, "addr": p.addr}))
+        .collect();
+    let path = data_dir.join(PEERS_FILE);
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&rows)?)?;
+    std::fs::rename(tmp, path)
+}
+
+/// Build the node: its identity from `data_dir`, Myco's two lanes, and the
+/// saved peers as static peers, so fips itself keeps them connected.
+pub fn build_node(data_dir: &Path) -> anyhow::Result<fips::Node> {
+    let nsec = crate::identity::load_or_generate(data_dir)?;
+    let identity = fips::Identity::from_secret_str(&nsec)
+        .map_err(|e| anyhow::anyhow!("stored node key unreadable: {e}"))?;
+
+    let mut config = fips::Config::new();
+    let control = fips_host::control::socket_path(&data_dir.to_string_lossy());
+    fips_host::node::prepare(&mut config, Path::new(&control));
+
+    let mut lanes: HashMap<String, fips::config::UdpConfig> = HashMap::new();
+    lanes.insert(
+        LAN_INSTANCE.to_string(),
+        fips::config::UdpConfig {
+            bind_addr: Some(format!("[::]:{LAN_PORT}")),
+            ..Default::default()
+        },
+    );
+    for (slot, instance) in AWARE_INSTANCES.iter().enumerate() {
+        lanes.insert(
+            instance.to_string(),
+            fips::config::UdpConfig {
+                bind_addr: Some(format!("[::]:{}", AWARE_BASE_PORT + slot as u16)),
+                ..Default::default()
+            },
+        );
+    }
+    // The internet is the path to use only when no radio or LAN path is.
+    lanes.insert(
+        PUBLIC_INSTANCE.to_string(),
+        fips::config::UdpConfig {
+            outbound_only: Some(true),
+            role: fips::config::TransportRole::Backup,
+            ..Default::default()
+        },
+    );
+    config.transports.udp = fips::config::TransportInstances::Named(lanes);
+
+    // BLE: the Kotlin radio drives fips's Android backend through the bridge
+    // in `ble`. A backup path: BLE's ~30 ms RTT scores close to an idle Wi-Fi
+    // Aware path, but carries kilobytes where Aware carries megabits, so a
+    // session should leave it as soon as anything else is up.
+    #[cfg(target_os = "android")]
+    {
+        config.transports.ble = fips::config::TransportInstances::Single(fips::config::BleConfig {
+            auto_connect: Some(true),
+            role: fips::config::TransportRole::Backup,
+            ..Default::default()
+        });
+        // USB: links arrive when a cable does (see `usb`).
+        config.transports.usb =
+            fips::config::TransportInstances::Single(fips::config::UsbConfig::default());
+    }
+
+    // TCP, outbound only (no bind address): the fallback to a bootstrap node
+    // that advertises TCP, for networks that block UDP. Backup, like the
+    // internet UDP lane.
+    config.transports.tcp = fips::config::TransportInstances::Single(fips::config::TcpConfig {
+        role: fips::config::TransportRole::Backup,
+        ..Default::default()
+    });
+
+    // Nostr is used only to read the bootstrap nodes' adverts. This phone
+    // never advertises itself: a public advert would publish its IP address.
+    // `configured_only` keeps advert-derived dials to the peers named below.
+    let nostr = &mut config.node.rendezvous.nostr;
+    nostr.enabled = true;
+    nostr.advertise = false;
+    nostr.policy = fips::config::NostrRendezvousPolicy::ConfiguredOnly;
+
+    let own_npub = identity.npub();
+    for node in crate::bootstrap::pick(&own_npub) {
+        let row = json!({"npub": node.npub, "alias": node.name, "via_nostr": true});
+        match serde_json::from_value::<fips::config::PeerConfig>(row) {
+            Ok(pc) => config.peers.push(pc),
+            Err(e) => tracing::warn!(node = node.name, error = %e, "skipping a bootstrap node"),
+        }
+    }
+
+    for peer in load_peers(data_dir) {
+        if config.peers.iter().any(|p| p.npub == peer.npub) {
+            continue;
+        }
+        // Through serde, so fields fips adds later keep their defaults.
+        let row = json!({
+            "npub": peer.npub,
+            "addresses": [{"transport": peer.transport(), "addr": peer.addr}],
+        });
+        match serde_json::from_value::<fips::config::PeerConfig>(row) {
+            Ok(pc) => config.peers.push(pc),
+            Err(e) => tracing::warn!(npub = %peer.npub, error = %e, "skipping a saved peer"),
+        }
+    }
+
+    fips::Node::with_identity(identity, config)
+        .map_err(|e| anyhow::anyhow!("building the node failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_addresses_go_out_on_the_lan_lane() {
+        assert_eq!(lane_for("192.168.1.7:4871"), "udp/lan");
+        assert_eq!(lane_for("[fe80::1%3]:4871"), "udp/lan");
+        assert_eq!(lane_for("[fd12::1]:4871"), "udp/lan");
+        assert_eq!(lane_for("203.0.113.7:2121"), "udp/public");
+        assert_eq!(lane_for("node.example.org:2121"), "udp/public");
+    }
+
+    #[test]
+    fn a_typed_peer_needs_an_npub_and_a_port() {
+        let npub = fips::Identity::generate().npub();
+        assert!(check_peer(&npub, "203.0.113.7:2121").is_ok());
+        assert!(check_peer(&npub, "203.0.113.7").is_err());
+        assert!(check_peer(&npub, ":2121").is_err());
+        assert!(check_peer("npub1nope", "203.0.113.7:2121").is_err());
+    }
+
+    #[test]
+    fn saved_peers_round_trip_and_reach_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let npub = fips::Identity::generate().npub();
+        let peers = vec![check_peer(&npub, "203.0.113.7:2121").unwrap()];
+        save_peers(dir.path(), &peers).unwrap();
+        assert_eq!(load_peers(dir.path()), peers);
+        let node = build_node(dir.path()).unwrap();
+        assert!(node.npub().starts_with("npub1"));
+    }
+}
