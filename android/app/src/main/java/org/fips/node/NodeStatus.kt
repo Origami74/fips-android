@@ -15,6 +15,9 @@ data class NodeStatus(
     /** The public nodes this phone links to by default (name, npub). */
     val bootstrap: List<Pair<String, String>> = emptyList(),
     val sharing: Boolean = true,
+    /** The Wi-Fi Aware lane's sockets: slot *i* is at `awarePort + i`. */
+    val awarePort: Int = 4872,
+    val awareSlots: Int = 4,
     val apps: List<App> = emptyList(),
     val error: String? = null,
 ) {
@@ -131,6 +134,8 @@ data class NodeStatus(
                     }
                 } ?: emptyList(),
                 sharing = o.optBoolean("sharing", true),
+                awarePort = o.optInt("aware_port", 4872),
+                awareSlots = o.optInt("aware_slots", 4),
                 apps = o.optJSONArray("apps")?.let { a ->
                     List(a.length()) { i ->
                         val p = a.getJSONObject(i)

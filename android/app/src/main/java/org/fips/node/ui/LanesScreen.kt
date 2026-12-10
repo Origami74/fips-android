@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.fips.node.Battery
 import org.fips.node.NodeStatus
 import org.fips.node.lanes.Lane
 import org.fips.node.lanes.Lanes
@@ -112,7 +113,7 @@ fun LanesScreen(
                 SubItem(
                     title = if (req is Requirement.Permission) "Needs: ${req.label}" else req.label,
                     why = req.why,
-                    button = if (req is Requirement.Permission) "Grant" else "Turn on",
+                    button = if (req is Requirement.Setting) req.button else "Grant",
                     onClick = { onFix(lane, req) },
                 )
             }
@@ -124,6 +125,16 @@ fun LanesScreen(
                     onClick = onRestart,
                 )
             }
+        }
+    }
+    if (!Battery.exempt(context)) {
+        Panel {
+            SubItem(
+                title = "Android may stop FIPS",
+                why = "Battery saving cuts the radios while the screen is off. Leave FIPS out of it to stay on the mesh.",
+                button = "Allow",
+                onClick = { runCatching { context.startActivity(Battery.ask(context)) } },
+            )
         }
     }
     Panel {

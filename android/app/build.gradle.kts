@@ -76,6 +76,8 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    // Whether any of the app is on screen, for the Bluetooth scan rate.
+    implementation("androidx.lifecycle:lifecycle-process:2.8.7")
     testImplementation("junit:junit:4.13.2")
     // The real org.json for JVM unit tests: android.jar's is stubs only.
     testImplementation("org.json:json:20250517")

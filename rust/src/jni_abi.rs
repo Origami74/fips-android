@@ -7,12 +7,12 @@
 //! Android only: host `cargo test` drives [`Core`] directly, so this file is
 //! checked by the cargo-ndk build.
 
-use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+use std::os::fd::IntoRawFd as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jint, jstring, JNI_FALSE};
 use jni::JNIEnv;
 use serde_json::json;
 
@@ -194,95 +194,24 @@ pub extern "system" fn Java_org_fips_node_FipsNative_dropUsbLinks(_env: JNIEnv, 
     with_core(|c| c.drop_usb_links());
 }
 
-/// Pump the VpnService tunnel's `fd` (a detached duplicate; ownership passes
-/// here). Replaces any pump running. False when `fd` is not a descriptor.
+/// The VpnService tunnel's pump, once the core is set up.
+pub(crate) fn pump() -> Option<Arc<fips_host::tun::Pump>> {
+    with_core(|c| c.pump())
+}
+
+/// The resolvers other apps' non-`.fips` DNS goes to.
+pub(crate) fn set_upstream_dns(servers: Vec<std::net::SocketAddr>) {
+    with_core(|c| c.set_upstream_dns(servers));
+}
+
+/// How many peers the Wi-Fi Aware chipset can carry at once. Kept; the next
+/// node built binds that many sockets (see `crate::lanes::aware_udp_slots`).
 #[no_mangle]
-pub extern "system" fn Java_org_fips_node_FipsNative_tunStart(
+pub extern "system" fn Java_org_fips_node_FipsNative_setAwareDataPaths(
     _env: JNIEnv,
     _class: JClass,
-    fd: jint,
-) -> jboolean {
-    let Some(pump) = with_core(|c| c.pump()) else {
-        return JNI_FALSE;
-    };
-    if fd < 0 {
-        return JNI_FALSE;
-    }
-    // SAFETY: Kotlin detached this descriptor and hands over sole ownership.
-    pump.start(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
-    JNI_TRUE
-}
-
-/// Move the pump onto the `fd` of a tunnel just re-established with new
-/// routes, keeping queue and firewall state. True once the old fd is no
-/// longer used; false means the pump stopped and Kotlin starts it afresh.
-/// Blocks up to two seconds.
-#[no_mangle]
-pub extern "system" fn Java_org_fips_node_FipsNative_tunSwap(
-    _env: JNIEnv,
-    _class: JClass,
-    fd: jint,
-) -> jboolean {
-    let Some(pump) = with_core(|c| c.pump()) else {
-        return JNI_FALSE;
-    };
-    if fd < 0 {
-        return JNI_FALSE;
-    }
-    // SAFETY: as in tunStart.
-    match pump.swap(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }) {
-        Ok(()) => JNI_TRUE,
-        Err(e) => {
-            tracing::warn!(error = %e, "TUN swap failed; Kotlin restarts the pump");
-            JNI_FALSE
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_org_fips_node_FipsNative_tunStop(_env: JNIEnv, _class: JClass) {
-    if let Some(pump) = with_core(|c| c.pump()) {
-        pump.stop();
-    }
-}
-
-/// The upstream resolvers, comma-separated (`8.8.8.8,2a00::53`; port 53
-/// unless given).
-#[no_mangle]
-pub extern "system" fn Java_org_fips_node_FipsNative_setUpstreamDns(
-    mut env: JNIEnv,
-    _class: JClass,
-    servers: JString,
+    count: jint,
 ) {
-    let list = get_string(&mut env, &servers);
-    let parsed: Vec<std::net::SocketAddr> = list
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| {
-            s.parse::<std::net::SocketAddr>()
-                .ok()
-                .or_else(|| s.parse::<std::net::IpAddr>().ok().map(|ip| (ip, 53).into()))
-        })
-        .collect();
-    with_core(|c| c.set_upstream_dns(parsed));
-}
-
-/// A peer the LAN browser found. Never blocks (see `crate::peers`).
-#[no_mangle]
-pub extern "system" fn Java_org_fips_node_FipsNative_peerFound(
-    mut env: JNIEnv,
-    _class: JClass,
-    npub: JString,
-    address: JString,
-    transport: JString,
-) -> jboolean {
-    let npub = get_string(&mut env, &npub);
-    let address = get_string(&mut env, &address);
-    let transport = get_string(&mut env, &transport);
-    if crate::peers::push(&npub, &address, &transport) {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    let count = u8::try_from(count.max(0)).unwrap_or(u8::MAX);
+    with_core(|c| c.set_aware_data_paths(count));
 }

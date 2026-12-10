@@ -14,6 +14,8 @@ import org.fips.node.MainActivity
 import org.fips.node.Node
 import org.fips.node.R
 import org.fips.node.NodeStatus
+import org.fips.node.aware.AwareCapability
+import org.fips.node.core.PublicNodesLane
 import org.fips.node.lanes.Lanes
 import org.fips.node.vpn.VpnSharing
 
@@ -54,7 +56,11 @@ class NodeService : Service() {
             notification(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
         )
+        // What this chipset's Wi-Fi Aware can carry, before the node binds its
+        // sockets (null leaves the last known answer).
+        AwareCapability.supportedDataPaths(this)?.let { FipsNative.setAwareDataPaths(it) }
         FipsNative.start()
+        PublicNodesLane.start(this)
         Lanes.startAll(this)
         VpnSharing.startIfWanted(this, NodeStatus.parse(FipsNative.status()).address)
         startTicker()

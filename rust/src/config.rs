@@ -4,11 +4,15 @@
 //!
 //! - **`udp/lan`** on [`LAN_PORT`], for neighbours on the same Wi-Fi. They
 //!   find each other by mDNS (`_fips._udp`), which the app runs, and the app
-//!   hands each one to the node as a `udp/lan` peer ([`crate::peers`]).
+//!   hands each one to the node as a `udp/lan` peer
+//!   ([`crate::platform_peers`]).
 //! - **`udp/public`**, outbound only, on an ephemeral port: for peers on the
 //!   internet the user added. A phone is never dialled from the internet, so
 //!   it accepts no handshakes there.
-//! - **`udp/aware0`…`aware3`**, the Wi-Fi Aware lane's data paths.
+//! - **`udp/aware0`…**, the Wi-Fi Aware lane's data paths, as many as the
+//!   chipset can carry.
+//!
+//! Their names and ports are in [`crate::lanes`].
 //!
 //! On Android also BLE and USB. Every transport is configured whether or not
 //! its switch is on: the switches start and stop the app's radios (which find
@@ -24,18 +28,10 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-/// The LAN lane's instance name and port. The port is fixed so the mDNS
-/// advert can name it before the node binds it; 4871 is Myco's, so a phone
-/// running either speaks the same LAN lane.
-pub const LAN_INSTANCE: &str = "lan";
-pub const LAN_PORT: u16 = 4871;
-/// The internet lane's instance name.
-pub const PUBLIC_INSTANCE: &str = "public";
-/// The Wi-Fi Aware lane: one UDP instance per concurrent data path, since a
-/// socket can be pinned to only one NDP network. Slot `i` binds
-/// `AWARE_BASE_PORT + i` (4872–4875), as in Myco, so the two apps interoperate.
-pub const AWARE_INSTANCES: [&str; 4] = ["aware0", "aware1", "aware2", "aware3"];
-pub const AWARE_BASE_PORT: u16 = 4872;
+use crate::lanes::{
+    aware_udp_slots, load_aware_slots, AWARE_UDP_BASE_PORT, AWARE_UDP_INSTANCES, LAN_UDP_INSTANCE,
+    LAN_UDP_PORT, PUBLIC_UDP_INSTANCE,
+};
 
 const PEERS_FILE: &str = "peers.json";
 
@@ -62,7 +58,11 @@ pub fn lane_for(addr: &str) -> String {
         // "[fe80::1%wlan0]:4871" does not parse as a SocketAddr.
         Err(_) => addr.starts_with("[fe80:") || addr.starts_with("[FE80:"),
     };
-    let instance = if local { LAN_INSTANCE } else { PUBLIC_INSTANCE };
+    let instance = if local {
+        LAN_UDP_INSTANCE
+    } else {
+        PUBLIC_UDP_INSTANCE
+    };
     format!("udp/{instance}")
 }
 
@@ -138,24 +138,33 @@ pub fn build_node(data_dir: &Path) -> anyhow::Result<fips::Node> {
 
     let mut lanes: HashMap<String, fips::config::UdpConfig> = HashMap::new();
     lanes.insert(
-        LAN_INSTANCE.to_string(),
+        LAN_UDP_INSTANCE.to_string(),
         fips::config::UdpConfig {
-            bind_addr: Some(format!("[::]:{LAN_PORT}")),
+            bind_addr: Some(format!("[::]:{LAN_UDP_PORT}")),
             ..Default::default()
         },
     );
-    for (slot, instance) in AWARE_INSTANCES.iter().enumerate() {
+    // As many as the chipset says it can carry — see `aware_udp_slots`. Read
+    // here rather than pushed live: a report that arrives after the node is up
+    // takes effect at the next start, not by restarting it under a working
+    // mesh.
+    let slots = aware_udp_slots(load_aware_slots(data_dir));
+    tracing::info!(
+        slots,
+        "Wi-Fi Aware UDP pool sized from the chipset's report"
+    );
+    for (slot, instance) in AWARE_UDP_INSTANCES.iter().take(slots as usize).enumerate() {
         lanes.insert(
             instance.to_string(),
             fips::config::UdpConfig {
-                bind_addr: Some(format!("[::]:{}", AWARE_BASE_PORT + slot as u16)),
+                bind_addr: Some(format!("[::]:{}", AWARE_UDP_BASE_PORT + slot as u16)),
                 ..Default::default()
             },
         );
     }
     // The internet is the path to use only when no radio or LAN path is.
     lanes.insert(
-        PUBLIC_INSTANCE.to_string(),
+        PUBLIC_UDP_INSTANCE.to_string(),
         fips::config::UdpConfig {
             outbound_only: Some(true),
             role: fips::config::TransportRole::Backup,
@@ -165,7 +174,7 @@ pub fn build_node(data_dir: &Path) -> anyhow::Result<fips::Node> {
     config.transports.udp = fips::config::TransportInstances::Named(lanes);
 
     // BLE: the Kotlin radio drives fips's Android backend through the bridge
-    // in `ble`. A backup path: BLE's ~30 ms RTT scores close to an idle Wi-Fi
+    // in `ble_bridge_jni`. A backup path: BLE's ~30 ms RTT scores close to an idle Wi-Fi
     // Aware path, but carries kilobytes where Aware carries megabits, so a
     // session should leave it as soon as anything else is up.
     #[cfg(target_os = "android")]
@@ -175,7 +184,7 @@ pub fn build_node(data_dir: &Path) -> anyhow::Result<fips::Node> {
             role: fips::config::TransportRole::Backup,
             ..Default::default()
         });
-        // USB: links arrive when a cable does (see `usb`).
+        // USB: links arrive when a cable does (see `usb_bridge`).
         config.transports.usb =
             fips::config::TransportInstances::Single(fips::config::UsbConfig::default());
     }

@@ -6,7 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.provider.Settings
-import org.fips.node.lan.LanDiscovery
+import org.fips.node.ap.ApRadio
 
 /**
  * One way this phone reaches its neighbours: a radio (or the LAN) that finds
@@ -72,6 +72,7 @@ sealed class Requirement {
         override val label: String,
         override val why: String,
         val intent: Intent,
+        val button: String = "Turn on",
         val check: (Context) -> Boolean,
     ) : Requirement() {
         override fun met(context: Context) = check(context)
@@ -102,8 +103,15 @@ object LanLane : Lane {
     override val key = "lan"
     override val title = "LAN"
     override val hint = "Neighbours on the same Wi-Fi, found by mDNS."
-    override fun start(context: Context) = LanDiscovery.start(context)
-    override fun stop(context: Context) = LanDiscovery.stop()
+
+    /** The Wi-Fi watch and the socket pin stay for the life of the process;
+     *  the switch is the browse and the advert. */
+    override fun start(context: Context) {
+        ApRadio.ensureStarted(context)
+        ApRadio.setEnabled(true)
+    }
+
+    override fun stop(context: Context) = ApRadio.setEnabled(false)
 }
 
 /**

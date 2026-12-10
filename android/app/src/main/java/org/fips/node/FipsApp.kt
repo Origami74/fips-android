@@ -19,6 +19,7 @@ class FipsApp : Application() {
         FipsNative.setSharing(Sharing.enabled(this))
         // Components that follow a lane switch (the USB attach screens).
         org.fips.node.lanes.Lanes.applySwitches(this)
+        Node.ensure(this)
     }
 
     companion object {

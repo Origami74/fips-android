@@ -2,6 +2,7 @@ package org.fips.node
 
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -63,6 +64,19 @@ object Node {
             context.startService(intent.setAction(NodeService.ACTION_STOP))
         }
         refresh()
+    }
+
+    /**
+     * Bring the node up for the process, if it is switched on, whatever
+     * started the process: the app, another app binding the node, a reboot, an
+     * update (Myco's `MeshStart`). Android refuses a foreground service from
+     * some background starts; then the next start of the app tries again.
+     */
+    fun ensure(context: Context) {
+        if (setupError != null || !wantedOn(context)) return
+        runCatching {
+            context.startForegroundService(Intent(context, NodeService::class.java).setAction(NodeService.ACTION_START))
+        }.onFailure { Log.w("FipsNode", "node not started", it) }
     }
 
     /** Stop and start the node again (it must be wanted on). */

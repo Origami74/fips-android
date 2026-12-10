@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.system.Os
 import android.util.Log
+import org.fips.node.core.NativeCore
 import java.io.File
 
 /**
@@ -55,7 +56,7 @@ class UsbAccessoryActivity : Activity() {
             // Detach: the core owns the descriptor from here and closes it
             // when the link ends.
             val fd = pfd.detachFd()
-            val taken = UsbNative.attachAccessory(fd)
+            val taken = NativeCore.usbAttachAccessory(fd)
             Log.i(TAG, "accessory ${accessory.manufacturer}/${accessory.model} v${accessory.version} → core (taken=$taken)")
             return taken
         }

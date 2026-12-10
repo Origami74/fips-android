@@ -49,6 +49,14 @@ sealed class SetupStep(
         permissions = listOf(Manifest.permission.POST_NOTIFICATIONS),
     )
 
+    data object KeepRunning : SetupStep(
+        title = "Keep running",
+        body = "Android asks to let FIPS run in the background, so it stays on the mesh while the screen is off.",
+        allow = "Allow",
+        glyph = Glyphs.Power,
+        permissions = emptyList(), // not a permission: Battery.ask
+    )
+
     class Nearby(missing: List<String>) : SetupStep(
         title = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) "Nearby devices" else "Location",
         body = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

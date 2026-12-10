@@ -2,10 +2,14 @@ package org.fips.node.aware
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import org.fips.node.FipsNative
 import org.fips.node.NodeStatus
@@ -14,7 +18,7 @@ import org.fips.node.lanes.Lane
 /**
  * The Wi-Fi Aware lane: phones nearby over direct Wi-Fi, no router. Runs
  * while the node does, inside NodeService's foreground; no service of its
- * own. See [AwareRadio].
+ * own. See [AwareRadio]. From Myco's `AwareService`.
  */
 object AwareLane : Lane {
     override val key = "aware"
@@ -31,10 +35,24 @@ object AwareLane : Lane {
     override fun supported(context: Context) =
         context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)
 
+    /** What the lane needs, and what is stopping it now (Myco's `RadioWarnings`). */
+    override fun requirements(context: Context): List<org.fips.node.lanes.Requirement> = permissions() + listOf(
+        org.fips.node.lanes.Requirement.Setting(
+            "Wi-Fi is off", "Wi-Fi Aware needs the phone's Wi-Fi on. It doesn't need to join a network.",
+            Intent(Settings.Panel.ACTION_WIFI),
+        ) { ctx -> ctx.getSystemService(WifiManager::class.java)?.isWifiEnabled != false },
+        org.fips.node.lanes.Requirement.Setting(
+            "Wi-Fi Aware was refused",
+            "Android refused it for lack of the nearby devices permission. Grant it in settings, then turn this off and on.",
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)),
+            "Open",
+        ) { !AwareHealth.permissionDenied },
+    )
+
     /** NEARBY_WIFI_DEVICES on 33+ (declared neverForLocation). On 29–32
      *  location: the permission, and location services on, without which
      *  Wi-Fi Aware is unavailable. */
-    override fun requirements(context: Context): List<org.fips.node.lanes.Requirement> =
+    private fun permissions(): List<org.fips.node.lanes.Requirement> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             listOf(
                 org.fips.node.lanes.Requirement.Permission(
@@ -71,7 +89,9 @@ object AwareLane : Lane {
     private fun startOnMain(app: Context, attempt: Int) {
         pending = null
         if (radio != null) return
-        val npub = runCatching { NodeStatus.parse(FipsNative.status()).npub }.getOrNull()
+        AwareHealth.permissionDenied = false // fresh start clears the stale flag
+        val status = runCatching { NodeStatus.parse(FipsNative.status()) }.getOrNull()
+        val npub = status?.npub
         if (npub == null) {
             if (attempt >= NPUB_ATTEMPTS) {
                 Log.w(TAG, "no node identity; Wi-Fi Aware not started")
@@ -82,8 +102,18 @@ object AwareLane : Lane {
             main.postDelayed(retry, NPUB_RETRY_MS)
             return
         }
-        radio = AwareRadio(app, npub).also { it.start() }
-        Log.i(TAG, "Wi-Fi Aware lane started")
+        // Base port and pool size both come from the core, which is what
+        // actually bound the sockets — the radio gives each peer a slot within
+        // that range and pins slot i's socket to peer i's data path.
+        val port = status.awarePort
+        val slots = status.awareSlots
+        // The radio attaches now if Aware is available, or waits for it to
+        // become available (e.g. once the user turns Wi-Fi on) — it does not
+        // bail, so the lane stays armed. The UI pops the Wi-Fi panel when needed.
+        val r = AwareRadio(app, npub, port, slots)
+        r.start()
+        radio = r
+        Log.i(TAG, "Wi-Fi Aware lane started (ports $port..${port + slots - 1}, available=${r.isAvailable()})")
     }
 
     private const val NPUB_ATTEMPTS = 10

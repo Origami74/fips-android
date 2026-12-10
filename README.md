@@ -10,7 +10,7 @@ so the app doesn't depend on Myco. The look follows the FIPS Node apps
 
 ## What it does
 
-- **Runs a FIPS node**, with no VPN. The node's packets stay in the app
+- **Runs a FIPS node**, with no VPN, and brings it back after a reboot. The node's packets stay in the app
   (an app-owned TUN), so the phone's one VPN slot stays free.
 - **Links to public nodes.** Two of the FIPS project's recommended nodes,
   picked per phone. Their addresses come from their Nostr adverts: UDP first,
@@ -37,32 +37,50 @@ so the app doesn't depend on Myco. The look follows the FIPS Node apps
   - `src/core.rs` — the node's lifecycle, its status, and the share hub.
   - `src/config.rs` — the node's transports and saved peers.
   - `src/bootstrap.rs` — the recommended public nodes.
-  - `src/peers.rs` — found peers handed to the node over its control socket.
-  - `src/ble.rs`, `src/aware.rs`, `src/usb.rs` — the radio bridges.
-  - `src/jni_abi.rs` — the JNI surface (`FipsNative.kt`).
+  - `src/lanes.rs` — each lane's ports and transport instances.
+  - `src/platform_peers.rs` — found peers handed to the node over its control
+    socket.
+  - `src/ble_bridge_jni.rs`, `aware_bridge_jni.rs`, `usb_bridge.rs`,
+    `udp_fd_bridge.rs`, `tun_bridge_jni.rs` — the bridges to the radios and the
+    VPN (`core/NativeCore.kt`).
+  - `src/jni_abi.rs` — the app's own calls (`FipsNative.kt`).
 - `android/app/` — the app (Kotlin, Compose).
   - `service/NodeService.kt` — runs the node in the foreground.
   - `service/FipsNodeService.kt` — the node, for other apps.
   - `lanes/` — the transport switches and what each needs.
-  - `lan/`, `ble/`, `aware/`, `usb/` — the radios.
+  - `ap/` (LAN), `ble/`, `aware/`, `usb/` — the radios.
+  - `core/` — the native bridges, and pinning a lane's socket to its network.
   - `vpn/` — the VPN for other apps.
   - `ui/` — Home, Peers, Ways to connect, Apps, first-start setup.
 - `android/client/` — the library other apps add to use the node.
 
 ## Where the code comes from
 
-Most of it is ported from Myco (MIT):
+Most of it is Myco's (MIT), copied at commit `9b364ea` and fitted: package and
+JNI names, and one node service in place of Myco's one service per radio.
 
-| Here | From Myco |
+| Here | In Myco |
 | --- | --- |
-| `rust/fips-host/` | `fips-host/`, copied at commit `9b364ea` |
-| `config.rs` transports | `myco-core/src/runtime.rs` `build_node` |
-| `peers.rs` | `myco-core/src/platform_peers.rs` |
+| `rust/fips-host/` | `fips-host/` |
+| `rust/src/*_bridge*.rs`, `platform_peers.rs`, `node_hooks.rs` | `myco-core/src/`, same names |
+| `lanes.rs`, `config.rs` | `myco-core/src/runtime.rs` |
 | `identity.rs` | `myco-core/src/identity_store.rs` |
-| `ble.rs`, `aware.rs`, `usb.rs` | `ble_bridge_jni.rs`, `aware_bridge_jni.rs` + `udp_fd_bridge.rs`, `usb_bridge.rs` |
-| `ble/`, `aware/`, `usb/`, `lan/` | `android/.../ble/`, `aware/`, `usb/`, `ap/ApRadio.kt` |
-| `vpn/` | `android/.../vpn/` |
-| `FipsNodeService.kt`, `IFipsNode.aidl` | `android/.../fipsnode/` |
+| `ble/`, `aware/`, `usb/`, `ap/`, `core/` | `android/.../`, same names |
+| `BleLane.kt`, `AwareLane.kt`, `UsbLane.kt` | `BleService.kt`, `AwareService.kt`, `UsbService.kt` |
+| `vpn/FipsVpnService.kt` | `vpn/MycoVpnService.kt` |
+| `BootReceiver.kt`, `Node.ensure` | `MeshStart.kt` |
+| `FipsNodeService.kt`, `IFipsNode.aidl` | `fipsnode/` |
+
+To bring over a fix, diff the two files. What differs on purpose:
+
+- **LAN:** holds a multicast lock while browsing, retries a browse that failed
+  to start, and keeps dialling a peer that has only one address.
+- **Wi-Fi Aware:** all its work runs on one thread, and a refused permission
+  stops a data path instead of crashing the app.
+- **Bluetooth:** the node can ask for a fresh radio after it restarts, and a
+  failing channel doesn't end the accept loop. Advertised names aren't read.
+- **USB:** switching the lane off drops its links.
+- **VPN:** no HTTP or SOCKS exit.
 
 Changes to `fips-host` here are this repo's own from now on.
 

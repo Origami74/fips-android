@@ -10,7 +10,7 @@
 //!   [`Hub`];
 //! - a [`StatusCache`] fed from the control socket, read by the UI without
 //!   waiting;
-//! - the found-peer drainer ([`crate::peers`]).
+//! - the found-peer drainer ([`crate::platform_peers`]).
 //!
 //! The netstack and hub outlive any one node: a node rebuilt after a stop
 //! comes up with the same identity, so attached apps keep their pipes and
@@ -42,25 +42,6 @@ const STATUS_EVERY: Duration = Duration::from_secs(2);
 /// How often a start queued behind a drain is retried.
 const PENDING_EVERY: Duration = Duration::from_millis(500);
 
-/// Where the node's ends meet the platform.
-struct Hooks {
-    bridge: Bridge,
-}
-
-impl fips_host::node::Hooks for Hooks {
-    fn attach(&self, node: &mut fips::Node) {
-        // One MSS ceiling for every peer (fips-host open question §1).
-        let max_mss = node.effective_ipv6_mtu().saturating_sub(60);
-        let (to_node, from_node) = node.enable_app_owned_tun();
-        self.bridge.install(to_node, from_node, max_mss);
-        crate::radios::attach(node);
-    }
-
-    fn draining(&self) {
-        crate::radios::draining();
-    }
-}
-
 /// The USB transport's id as the control socket names it: a single
 /// instance has no name, so `path_pin` needs its id.
 async fn usb_transport_id(control: &ControlClient) -> Option<String> {
@@ -75,6 +56,23 @@ async fn usb_transport_id(control: &ControlClient) -> Option<String> {
             Value::String(s) => s.rsplit(':').next().map(str::to_string),
             _ => None,
         })
+}
+
+/// What the radios last said they were doing, `null` where one never has.
+/// For diagnosis; nothing decides by it.
+fn radios() -> Value {
+    #[cfg(target_os = "android")]
+    return json!({
+        "ble_scanning": crate::ble_bridge_jni::ble_scanning(),
+        "ble_advertising": crate::ble_bridge_jni::ble_advertising(),
+        "aware_discovering": crate::aware_bridge_jni::aware_discovering(),
+    });
+    #[cfg(not(target_os = "android"))]
+    Value::Null
+}
+
+fn aware_slots(data_dir: &Path) -> u8 {
+    crate::lanes::aware_udp_slots(crate::lanes::load_aware_slots(data_dir))
 }
 
 /// Where the node stands, for the UI.
@@ -119,6 +117,8 @@ pub struct Core {
     sharing: bool,
     started_at: Option<Instant>,
     error: Option<String>,
+    /// The Wi-Fi Aware sockets the node last built binds.
+    aware_slots: u8,
 }
 
 impl Core {
@@ -132,10 +132,11 @@ impl Core {
             .enable_all()
             .build()?;
         let node = config::build_node(data_dir)?;
+        let aware_slots = aware_slots(data_dir);
         let me = LocalIdentity::of_node(&node);
 
         let bridge = Bridge::new(NoHooks);
-        let mut host = NodeHost::new(Arc::new(Hooks {
+        let mut host = NodeHost::new(Arc::new(crate::node_hooks::NodeHooks {
             bridge: bridge.clone(),
         }));
         host.set_node(node);
@@ -159,7 +160,7 @@ impl Core {
             STATUS_EVERY,
             Some(host.live()),
         );
-        crate::peers::spawn_drainer(rt.handle(), control.clone(), host.live());
+        crate::platform_peers::spawn_drainer(rt.handle(), control.clone(), host.live());
 
         let to_mesh = bridge.clone();
         let hub = Hub::new(
@@ -187,6 +188,7 @@ impl Core {
             sharing: true,
             started_at: None,
             error: None,
+            aware_slots,
         }));
         Self::spawn_pending_poll(&core);
         Ok(core)
@@ -251,7 +253,10 @@ impl Core {
         // used the last one up.
         if !self.host.has_node() {
             match config::build_node(&self.data_dir) {
-                Ok(node) => self.host.set_node(node),
+                Ok(node) => {
+                    self.aware_slots = aware_slots(&self.data_dir);
+                    self.host.set_node(node);
+                }
                 Err(e) => {
                     self.error = Some(format!("{e}"));
                     return;
@@ -324,6 +329,29 @@ impl Core {
         if let Some(a) = self.clients.remove(&uid) {
             a.handle.disconnect();
             tracing::info!(uid, "an app detached from the node");
+        }
+    }
+
+    /// How many concurrent Wi-Fi Aware data paths the chipset says it
+    /// carries. Used by the next node built, see `crate::lanes`. One built
+    /// but not started yet is built again with it.
+    pub fn set_aware_data_paths(&mut self, count: u8) {
+        if let Err(e) = crate::lanes::store_aware_slots(&self.data_dir, count) {
+            tracing::warn!(error = %e, "keeping the Wi-Fi Aware capability failed");
+            return;
+        }
+        if !self.host.is_running()
+            && !self.host.is_pending()
+            && self.host.has_node()
+            && self.aware_slots != aware_slots(&self.data_dir)
+        {
+            match config::build_node(&self.data_dir) {
+                Ok(node) => {
+                    self.aware_slots = aware_slots(&self.data_dir);
+                    self.host.set_node(node);
+                }
+                Err(e) => tracing::warn!(error = %e, "rebuilding the node failed"),
+            }
         }
     }
 
@@ -482,7 +510,10 @@ impl Core {
                 .map(|r| json!({"name": r.name, "npub": r.npub}))
                 .collect::<Vec<_>>(),
             "sharing": self.sharing,
+            "aware_port": crate::lanes::AWARE_UDP_BASE_PORT,
+            "aware_slots": self.aware_slots,
             "apps": apps,
+            "radios": radios(),
             "error": self.error,
         })
         .to_string()
@@ -520,6 +551,16 @@ mod tests {
         assert_eq!(status["phase"], "off");
         assert!(status["npub"].as_str().unwrap().starts_with("npub1"));
         assert!(status["address"].as_str().unwrap().starts_with("fd"));
+    }
+
+    #[test]
+    fn the_chipset_report_reaches_the_first_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(dir.path()).unwrap();
+        let mut core = core.lock().unwrap();
+        core.set_aware_data_paths(8);
+        let status: Value = serde_json::from_str(&core.status_json()).unwrap();
+        assert_eq!(status["aware_slots"], 8);
     }
 
     #[test]

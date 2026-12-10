@@ -67,6 +67,9 @@ class MainActivity : ComponentActivity() {
     private val askSetupPermission =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { nextSetupStep() }
 
+    private val askBattery =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { nextSetupStep() }
+
     // ---- the VPN ----
 
     /** Whether the VPN switch is on (the saved wish, not whether it is up). */
@@ -163,6 +166,10 @@ class MainActivity : ComponentActivity() {
 
     /** One card's Allow: Android's own prompt. */
     private fun askFor(step: SetupStep) {
+        if (step is SetupStep.KeepRunning) {
+            runCatching { askBattery.launch(Battery.ask(this)) }.onFailure { nextSetupStep() }
+            return
+        }
         askSetupPermission.launch(step.permissions.toTypedArray())
     }
 
@@ -278,6 +285,7 @@ class MainActivity : ComponentActivity() {
             }
             val missing = Lanes.allMissing(context)
             if (missing.isNotEmpty()) add(SetupStep.Nearby(missing))
+            if (!Battery.exempt(context)) add(SetupStep.KeepRunning)
         }
     }
 }

@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import org.fips.node.core.NativeCore
 
 /**
  * Started by Android when this phone holds a USB cable's host role and a
@@ -64,7 +65,7 @@ class UsbDeviceActivity : Activity() {
             }
             val taken = try {
                 val dup = ParcelFileDescriptor.fromFd(conn.fileDescriptor)
-                UsbNative.attachHostDevice(dup.detachFd())
+                NativeCore.usbAttachHostDevice(dup.detachFd())
             } catch (t: Throwable) {
                 Log.w(TAG, "could not hand ${device.deviceName} to the core", t)
                 false

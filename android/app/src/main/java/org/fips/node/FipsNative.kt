@@ -1,7 +1,8 @@
 package org.fips.node
 
 /**
- * The native core (`rust/src/jni_abi.rs`). One node per process, set up by
+ * The native core (`rust/src/jni_abi.rs`). The radios' bridges are in
+ * [org.fips.node.core.NativeCore]. One node per process, set up by
  * [init]. Every call returns at once except [request], which waits on the
  * node: call that only from a Binder thread.
  */
@@ -40,18 +41,8 @@ object FipsNative {
     /** Close every USB link without an unplug (the USB switch went off). */
     external fun dropUsbLinks()
 
-    /** Pump the VPN tunnel's fd (a detached dup; ownership passes). */
-    external fun tunStart(fd: Int): Boolean
-
-    /** Move the pump onto a re-established tunnel's fd. False: it stopped,
-     *  start it afresh. Blocks up to 2 s. */
-    external fun tunSwap(fd: Int): Boolean
-
-    external fun tunStop()
-
-    /** Resolvers for other apps' non-`.fips` DNS, comma-separated. */
-    external fun setUpstreamDns(servers: String)
-
-    /** A peer the LAN browser found. Never blocks. */
-    external fun peerFound(npub: String, address: String, transport: String): Boolean
+    /** How many concurrent Wi-Fi Aware data paths the chipset carries (see
+     *  `aware.AwareCapability`). Kept; the next node start binds that many
+     *  sockets. */
+    external fun setAwareDataPaths(count: Int)
 }

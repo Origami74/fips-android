@@ -1,9 +1,6 @@
 package org.fips.node.ble
 
 import android.Manifest
-import android.app.Activity
-import android.app.ActivityManager
-import android.app.Application
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
@@ -12,27 +9,30 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
+import org.fips.node.core.NativeCore
 import org.fips.node.lanes.Lane
 
 /**
- * The Bluetooth LE lane: owns the [BleRadio] and hands it to the node.
+ * The Bluetooth LE lane: owns the [BleRadio] and hands it to the node. Myco's
+ * `BleService`, without the service: the radio runs while
+ * [org.fips.node.service.NodeService] keeps the process in the foreground, and
+ * the lane starts and stops with it.
  *
- * 1. build the radio and its bridge ([BleNative.bridgeNew]), which goes into
- *    the node's radio slot (now, or when the node is built);
- * 2. the node's BLE transport then drives it: listen, advertise, scan.
+ * 1. create the radio, inject the byte-bridge into the core ([NativeCore.bleBridgeNew]),
+ * 2. the node's BLE transport then drives the radio (listen/advertise/scan)
+ *    over the bridge.
  *
- * No service of its own: the radio runs while [org.fips.node.service.NodeService]
- * keeps the process in the foreground, and the lane starts and stops with it.
- *
- * It also follows the **Bluetooth adapter**, for the radio's whole life. A
- * radio built against an adapter that is off has no listener, no advert and
- * no scan, so the lane parks when Bluetooth goes away and rebuilds the radio
- * when it comes back. It rebuilds, too, when the scanner goes deaf under an
- * adapter that says it is on, and when the core asks for a fresh radio.
+ * It also owns the **Bluetooth adapter watch**. The radio can only be built
+ * against an adapter that is ON, so the lane follows the adapter for the
+ * radio's whole life: parking when Bluetooth goes away and rebuilding
+ * it when Bluetooth comes back. See [applyAdapterState].
  *
  * Every state change runs on the main thread.
  */
@@ -41,52 +41,88 @@ object BleLane : Lane {
     override val title = "Bluetooth"
     override val hint = "Phones nearby, no network needed. Slow."
 
-    private const val TAG = "FipsBleLane"
-
-    /** How long a settled adapter state stands before it is acted on: it
-     *  collapses an off/on/off flurry into one decision, and gives the stack a
-     *  moment after STATE_ON, before which an L2CAP listener often won't bind. */
-    private const val ADAPTER_SETTLE_MS = 1_500L
-
-    /** How long after a rebuild to confirm the listener actually bound. */
-    private const val REBUILD_CHECK_MS = 5_000L
-
-    /** Rebuild attempts per adapter change before the lane is left alone, so
-     *  a chipset that will not open a listener cannot loop forever. */
-    private const val MAX_REBUILDS = 3
-
-    private val handler = Handler(Looper.getMainLooper())
-
     private var appContext: Context? = null
     private var radio: BleRadio? = null
     private var bridgeHandle: Long = 0
 
-    /** Between [start] and [stop], whether or not a radio is up. */
+    /** True between [start] and [stop], whether or not a radio is up: a
+     *  parked lane is running too. */
     private var running = false
 
-    /** The lane is down because Bluetooth is off. Only a parked lane is
-     *  rebuilt on STATE_ON, so a duplicate ON cannot bounce a healthy radio. */
+    /**
+     * The lane is down because **Bluetooth is off**, as opposed to down because
+     * nobody asked for it. Only a parked lane is rebuilt on `STATE_ON`, so a
+     * duplicate or spurious settle cannot bounce a healthy radio and drop its
+     * peers.
+     */
     private var parked = false
 
-    /** An adapter STATE_OFF was broadcast since the last settle: a Bluetooth
-     *  process restart goes OFF and ON inside [ADAPTER_SETTLE_MS], and the
-     *  radio's scanner, advert and listener died with the old process. */
+    /**
+     * An adapter `STATE_OFF` was broadcast since the last settle. A Bluetooth
+     * process restart (a controller timeout, `hci_timeout_abort`) goes OFF and
+     * ON again inside [ADAPTER_SETTLE_MS], so the settle only ever sees ON and
+     * the lane never parks — yet the radio's scanner, advertiser and L2CAP
+     * listener all belonged to the process that died. Remembering the OFF is
+     * what tells that apart from a duplicate ON.
+     */
     private var sawOff = false
 
     /** Consecutive rebuilds that came up without an L2CAP listener. */
     private var rebuilds = 0
 
     private var adapterWatch: BroadcastReceiver? = null
-    private var visibility: Visibility? = null
+    private val handler = Handler(Looper.getMainLooper())
+
+    // App-visibility observer: while no activity is visible (home button, screen
+    // off), drop BLE discovery from LOW_LATENCY to a duty-cycled LOW_POWER scan —
+    // the dominant background battery cost. ProcessLifecycleOwner's onStop fires
+    // for both cases; onStart restores full intensity. Established connections
+    // are untouched either way.
+    private val visibilityObserver = object : DefaultLifecycleObserver {
+        override fun onStart(owner: LifecycleOwner) {
+            radio?.setBackgroundMode(false)
+        }
+
+        override fun onStop(owner: LifecycleOwner) {
+            radio?.setBackgroundMode(true)
+        }
+    }
 
     override fun supported(context: Context): Boolean =
         context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE) &&
             (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter != null
 
+    /** What the lane needs, and what is stopping it now (Myco's `RadioWarnings`). */
+    override fun requirements(context: Context): List<org.fips.node.lanes.Requirement> = buildList {
+        addAll(permissions(context))
+        add(
+            org.fips.node.lanes.Requirement.Setting(
+                "Bluetooth is off", "Nearby peers can't be found while the phone's Bluetooth is off.",
+                Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE),
+            ) { ctx -> adapterOn(ctx) },
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Some vendors' Bluetooth returns no scan results while location is
+            // off, whatever the app declares, and reports no error. Shown only
+            // once the scanner has been silent a full minute: on most phones
+            // location being off is fine.
+            add(
+                org.fips.node.lanes.Requirement.Setting(
+                    "Location is off",
+                    "Others can find this phone, but it can't find them. This phone's Bluetooth scanning needs location on.",
+                    Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS),
+                ) { ctx ->
+                    !BleHealth.scannerConfirmedSilent ||
+                        ctx.getSystemService(android.location.LocationManager::class.java)?.isLocationEnabled != false
+                },
+            )
+        }
+    }
+
     /** Nearby devices on 31+ (scan declared neverForLocation). On 29–30 BLE
      *  scanning is gated on location: the permission, and location services
      *  switched on, or scans return nothing. */
-    override fun requirements(context: Context): List<org.fips.node.lanes.Requirement> =
+    private fun permissions(context: Context): List<org.fips.node.lanes.Requirement> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             // One Android prompt ("Nearby devices") grants all three.
             listOf(
@@ -127,9 +163,17 @@ object BleLane : Lane {
         if (running) return
         appContext = context
         running = true
+        // Every path to a peer is kept, so one on Wi-Fi Aware is dialled over
+        // BLE as well: that standby carries it the moment Wi-Fi goes away.
+        BleRadio.multipathCore = true
+        // Registered here, exactly once per start, and for the whole
+        // of it: the watch has to outlive the radio, because the case it exists
+        // for is precisely the one where there is no working radio to hang it
+        // off. Unregistered in [stopLane].
         registerAdapterWatch(context)
-        visibility = Visibility(context).also { it.register() }
-        buildRadio()
+        BleRadio.onScannerDeaf = { handler.post(rebuildDeafLane) }
+        BleRadio.onRebuildRequested = { handler.post(rebuildRequested) }
+        startBle()
     }
 
     private fun stopLane() {
@@ -138,12 +182,11 @@ object BleLane : Lane {
         handler.removeCallbacks(checkRebuild)
         handler.removeCallbacks(rebuildDeafLane)
         handler.removeCallbacks(rebuildRequested)
-        teardown()
-        visibility?.unregister()
-        visibility = null
-        val ctx = appContext
-        adapterWatch?.let { w -> ctx?.let { runCatching { it.unregisterReceiver(w) } } }
+        BleRadio.onScannerDeaf = null
+        BleRadio.onRebuildRequested = null
+        adapterWatch?.let { w -> runCatching { appContext?.unregisterReceiver(w) } }
         adapterWatch = null
+        teardown()
         running = false
         parked = false
         sawOff = false
@@ -151,28 +194,40 @@ object BleLane : Lane {
         Log.i(TAG, "BLE lane stopped")
     }
 
-    /** Build a radio and hand it to the node. */
-    private fun buildRadio() {
+    private fun startBle() {
         if (radio != null) return
         val ctx = appContext ?: return
         val r = BleRadio(ctx)
-        // Seeded before native code can start a scan.
-        r.setBackgroundMode(visibility?.visible == false)
-        r.onScannerDeaf = { handler.post(rebuildDeafLane) }
-        r.onRebuildRequested = { handler.post(rebuildRequested) }
-        val handle = runCatching { BleNative.bridgeNew(r) }
+        // CREATED does not replay onStop when the observer is registered. Seed
+        // every new radio before native code can start scanning, including an
+        // adapter rebuild while no activity is visible.
+        r.setBackgroundMode(!ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        val handle = runCatching { NativeCore.bleBridgeNew(r) }
             .onFailure { Log.e(TAG, "native BLE bridge unavailable", it) }
             .getOrDefault(0L)
         if (handle == 0L) {
-            Log.e(TAG, "bridgeNew failed")
+            Log.e(TAG, "bleBridgeNew failed")
             r.shutdown()
             return
         }
         r.bindBridge(handle)
         radio = r
         bridgeHandle = handle
-        // A radio built with the adapter off has no listener, advert or scan;
-        // STATE_ON then knows there is a lane to recover.
+
+        // Inject-then-start: the node's BLE transport picks up the bridge and
+        // begins driving the radio (listen → advertise → scan). A running node
+        // is never bounced to adopt this radio: the core resolves the injected
+        // bridge per operation, so the fresh one above is picked up in place.
+        //
+        // Follow subsequent visibility changes; the initial mode was set before
+        // exposing the radio to the bridge above.
+        ProcessLifecycleOwner.get().lifecycle.addObserver(visibilityObserver)
+        // A radio built against an adapter that is off has no listener, no
+        // advert and no scan — the core's `listen` returns 0 and both
+        // `bluetoothLeScanner` and `bluetoothLeAdvertiser` are null. Record
+        // that so `STATE_ON` knows there is a lane to recover, which is the
+        // cold-start half of the bug: with Bluetooth already off at launch,
+        // nothing later asked the radio to try again.
         parked = !adapterOn()
         if (parked) {
             Log.w(TAG, "BLE lane started with Bluetooth off — parked, waiting for the adapter")
@@ -181,50 +236,82 @@ object BleLane : Lane {
         }
     }
 
-    /** Drop the radio and retract it from the node. Shutting the radio down
-     *  closes its channels, which the node sees as links lost. */
+    /** Drop the radio and retract it from the core. The node stays as it is:
+     *  shutting the radio down closes its channels, which the core observes as
+     *  channel closures. */
     private fun teardown() {
+        ProcessLifecycleOwner.get().lifecycle.removeObserver(visibilityObserver)
         radio?.shutdown()
         radio = null
-        if (bridgeHandle != 0L) runCatching { BleNative.release(bridgeHandle) }
+        // Retract the dead radio from the core's slot. Without this the core kept
+        // holding it, and the next node rebuild (a mesh toggle) installed the
+        // shut-down radio into the fresh slot — so `listen` and `start_advertising`
+        // ran against closed sockets until `bleBridgeNew` replaced it a second
+        // later. An empty slot parks the backend instead, which is correct. The
+        // handle goes with it: the radio's I/O threads may still use it as they
+        // wind down, and then find no bridge behind it.
+        if (bridgeHandle != 0L) runCatching { NativeCore.bleBridgeClear(bridgeHandle) }
         bridgeHandle = 0
     }
 
     // ---- Bluetooth adapter watch ----
 
+    /**
+     * Follow `BluetoothAdapter.ACTION_STATE_CHANGED` for the life of the
+     * lane.
+     *
+     * Without this, turning Bluetooth off and on again left the process
+     * permanently deaf: scanning is only ever started by the core's
+     * `RadioIntent` when a radio is installed, and nothing re-installed one.
+     * The adapter is the only thing that knows it came back.
+     */
     private fun registerAdapterWatch(context: Context) {
         if (adapterWatch != null) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
                 val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-                // Settled states only: mid-flight the stack still refuses a
-                // listener and hands out a null scanner.
+                // STATE_TURNING_ON / STATE_TURNING_OFF broadcast too, and acting
+                // on them is worse than useless: mid-flight the stack still
+                // rejects `listenUsingInsecureL2capChannel` and still hands out
+                // a null scanner, so a rebuild there fails and leaves the lane
+                // looking rebuilt. Settled states only.
                 if (state != BluetoothAdapter.STATE_ON && state != BluetoothAdapter.STATE_OFF) return
                 Log.i(TAG, "bluetooth adapter ${if (state == BluetoothAdapter.STATE_ON) "ON" else "OFF"}")
                 if (state == BluetoothAdapter.STATE_OFF) sawOff = true
-                // Coalesce: one rebuild-or-park against whatever the adapter
-                // finally settled on.
+                // Coalesce. Each settled state cancels the pending apply and
+                // re-arms it, so an off/on/off flurry converges on **one**
+                // rebuild-or-park decided against whatever the adapter finally
+                // settled on — never a stack of bounces racing each other for
+                // the core's radio slot. The same delay doubles as the stack's
+                // grace period after STATE_ON, before which an L2CAP listener
+                // often will not bind.
                 handler.removeCallbacks(settleAdapterState)
                 handler.postDelayed(settleAdapterState, ADAPTER_SETTLE_MS)
             }
         }
         adapterWatch = receiver
-        // A system broadcast: no export flag needed for it.
         context.registerReceiver(receiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
     }
 
     private val settleAdapterState = Runnable { applyAdapterState() }
 
-    /** The scanner went deaf under an adapter that reports ON: rebuild once
-     *  per deaf spell (the radio asks again only after a real advert). */
+    /**
+     * The radio's scanner has gone deaf under an adapter that reports ON (see
+     * [BleRadio.onScannerDeaf]): rebuild the lane once, as for a Bluetooth
+     * restart. Only once per deaf spell — the radio asks again only after a
+     * real advert has been heard — so a place where there is truly nothing
+     * to hear, or a scan blocked by location being off, costs one rebuild,
+     * not a rebuild every few minutes.
+     */
     private val rebuildDeafLane = Runnable {
         if (!running || parked || !adapterOn()) return@Runnable
         rebuilds = 0
         rebuildLane("scanner heard nothing for ${BleRadio.DEAF_WINDOWS} windows")
     }
 
-    /** The core asked for a fresh radio: the node was rebuilt under this one. */
+    /** The core asked for a fresh radio: the node was rebuilt under this one
+     *  (see [BleRadio.requestRebuild]). */
     private val rebuildRequested = Runnable {
         if (!running || parked) return@Runnable
         rebuilds = 0
@@ -232,98 +319,100 @@ object BleLane : Lane {
     }
 
     /**
-     * Bring the lane into line with the adapter. Recovery is a full rebuild
-     * of the radio, not a re-issued scan: with Bluetooth off the L2CAP
-     * listener never opened either, and a rebuild has the core re-apply
-     * listen → advertise → scan in that order, so the PSM it advertises is
-     * the one `listen()` just bound.
+     * Bring the lane into line with the adapter.
+     *
+     * Reads the adapter directly rather than the broadcast's `EXTRA_STATE`:
+     * after coalescing, the only state that matters is the one it settled on.
+     *
+     * Recovery is a **full rebuild of the radio**, not a re-issued scan. When
+     * Bluetooth was off, the L2CAP listener never opened either, so the radio
+     * has no PSM — re-issuing only the scan would leave a node that hears
+     * everyone and can be dialled by no one, advertising a PSM nothing listens
+     * on (the failure fixed in 86ce34d). A rebuild goes through the same path
+     * the mesh toggle uses: `bleBridgeClear` empties the core's radio slot,
+     * `bleBridgeNew` installs a fresh one, and the core's `RadioIntent` then
+     * re-applies listen → advertise → scan against it *in that order* — so the
+     * PSM it advertises is by construction the one `listen()` just bound.
      */
     private fun applyAdapterState() {
         if (!running) return
         if (adapterOn()) {
             val restarted = sawOff
             sawOff = false
-            if (!parked && !restarted) return
+            if (!parked && !restarted) {
+                Log.i(TAG, "bluetooth on and the lane was never parked — nothing to recover")
+                return
+            }
             rebuilds = 0
             rebuildLane(if (parked) "bluetooth came back" else "bluetooth restarted under a live radio")
         } else {
             sawOff = false
             handler.removeCallbacks(checkRebuild)
-            if (parked && radio == null) return
+            if (parked && radio == null) return // already parked; nothing to do
             parked = true
             Log.w(TAG, "bluetooth off — parking the BLE lane")
+            // Tears the radio down, which pushes scanning=false and
+            // advertising=false into the core's atomics.
             teardown()
         }
     }
 
-    /** Rebuild the radio from scratch and check, once, that it came up. */
+    /** Rebuild the radio from scratch and check, once, that it actually came up. */
     private fun rebuildLane(why: String) {
         rebuilds++
         Log.i(TAG, "$why — rebuilding the BLE lane (attempt $rebuilds)")
-        teardown()
-        // buildRadio re-reads the adapter and sets `parked` itself.
-        buildRadio()
+        if (radio != null) teardown()
+        // startBle re-reads the adapter and sets `parked`
+        // itself, so a rebuild that races Bluetooth going away again lands back
+        // in the parked state rather than claiming success.
+        startBle()
         handler.removeCallbacks(checkRebuild)
         handler.postDelayed(checkRebuild, REBUILD_CHECK_MS)
     }
 
-    /** Did the rebuild produce a dialable radio? [BleRadio.listenPsm] is
-     *  non-zero only while a real L2CAP server socket is bound. */
+    /**
+     * Did the rebuild produce a dialable radio?
+     *
+     * A rebuild issued a moment too early gets a scanner but no listener — the
+     * adapter is ON while the stack is still settling — and that is exactly the
+     * half-recovered state this whole change exists to avoid, so it is checked
+     * rather than assumed. [BleRadio.listenPsm] is non-zero only while a real
+     * L2CAP server socket is bound.
+     */
     private val checkRebuild = Runnable {
         if (!running) return@Runnable
         val psm = radio?.listenPsm ?: 0
         when {
             !adapterOn() -> Unit // an OFF overtook us; applyAdapterState owns it
             psm != 0 -> {
-                Log.i(TAG, "BLE lane recovered: L2CAP listener on PSM $psm")
+                Log.i(TAG, "BLE lane recovered: L2CAP listener bound to PSM $psm (advertised by the core)")
                 rebuilds = 0
             }
             rebuilds >= MAX_REBUILDS ->
-                Log.e(TAG, "BLE lane still has no L2CAP listener after $rebuilds rebuilds — waiting for the adapter")
+                Log.e(TAG, "BLE lane still has no L2CAP listener after $rebuilds rebuilds — giving up until the adapter changes again")
             else -> rebuildLane("no L2CAP listener after rebuild $rebuilds")
         }
     }
 
-    private fun adapterOn(): Boolean =
-        (appContext?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter?.isEnabled == true
+    private fun adapterOn(): Boolean = appContext?.let { adapterOn(it) } == true
 
-    /**
-     * Whether any of the app's activities is started. While none is (home
-     * button, screen off), discovery drops from LOW_LATENCY to a duty-cycled
-     * LOW_POWER scan — the dominant background battery cost.
-     */
-    private class Visibility(context: Context) : Application.ActivityLifecycleCallbacks {
-        private val app = context.applicationContext as Application
-        private var started = if (inForeground()) 1 else 0
+    private fun adapterOn(context: Context): Boolean =
+        (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter?.isEnabled == true
 
-        val visible: Boolean get() = started > 0
+    private const val TAG = "FipsBleLane"
 
-        fun register() = app.registerActivityLifecycleCallbacks(this)
+    /** How long a settled adapter state is left to stand before it is acted
+     *  on. Two jobs at once: it collapses an off/on/off flurry into one
+     *  decision, and it gives the Bluetooth stack a moment after `STATE_ON`
+     *  — the adapter reports enabled before an L2CAP listener will reliably
+     *  bind. [checkRebuild] covers the case where it is still too soon. */
+    private const val ADAPTER_SETTLE_MS = 1_500L
 
-        fun unregister() = app.unregisterActivityLifecycleCallbacks(this)
+    /** How long after a rebuild to confirm the listener actually bound. */
+    private const val REBUILD_CHECK_MS = 5_000L
 
-        override fun onActivityStarted(activity: Activity) {
-            started++
-            if (started == 1) radio?.setBackgroundMode(false)
-        }
-
-        override fun onActivityStopped(activity: Activity) {
-            if (started == 0) return
-            started--
-            if (started == 0) radio?.setBackgroundMode(true)
-        }
-
-        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
-        override fun onActivityResumed(activity: Activity) {}
-        override fun onActivityPaused(activity: Activity) {}
-        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
-        override fun onActivityDestroyed(activity: Activity) {}
-
-        /** An activity is visible now (registered after it started). */
-        private fun inForeground(): Boolean {
-            val info = ActivityManager.RunningAppProcessInfo()
-            ActivityManager.getMyMemoryState(info)
-            return info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
-        }
-    }
+    /** Rebuild attempts per adapter change before the lane is left alone.
+     *  Bounded so a chipset that will not open a listener at all cannot
+     *  turn recovery into an endless radio-churn loop. */
+    private const val MAX_REBUILDS = 3
 }

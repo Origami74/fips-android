@@ -29,7 +29,7 @@ internal object UnderlyingNetwork {
     /**
      * The network the device's traffic actually leaves by.
      *
-     * This app is itself on its VPN, so `ConnectivityManager.activeNetwork` and the
+     * The app is itself on its VPN, so `ConnectivityManager.activeNetwork` and the
      * default-network callback name the VPN, not what is underneath; the
      * caller passes the system's pick separately ([systemDefault], from a
      * best-matching callback on Android 12+, or `activeNetwork` when that is

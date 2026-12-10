@@ -9,6 +9,7 @@ import android.util.Log
 import org.fips.node.FipsNative
 import org.fips.node.Node
 import org.fips.node.NodeStatus
+import org.fips.node.core.NativeCore
 import org.fips.node.lanes.Lane
 import org.fips.node.lanes.Lanes
 import org.fips.node.service.NodeService
@@ -72,7 +73,7 @@ object UsbLane : Lane {
         }
         // Descriptors no node took yet would block the cable's next
         // accessory session.
-        runCatching { UsbNative.dropPending() }
+        runCatching { NativeCore.usbDropPending() }
     }
 
     /**
