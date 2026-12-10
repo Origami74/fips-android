@@ -216,10 +216,17 @@ object BleLane : Lane {
 
     private val settleAdapterState = Runnable { applyAdapterState() }
 
-    /** The scanner went deaf under an adapter that reports ON: rebuild once
-     *  per deaf spell (the radio asks again only after a real advert). */
+    /** The scanner stayed deaf under an adapter that reports ON, even after
+     *  the radio restarted it once. Rebuild, but never under a live link: a
+     *  rebuild closes every channel and binds a new PSM. */
     private val rebuildDeafLane = Runnable {
         if (!running || parked || !adapterOn()) return@Runnable
+        val r = radio
+        if (r != null && r.hasLiveLink()) {
+            Log.i(TAG, "scanner deaf but a link is live — keeping the lane, restarting the scanner only")
+            r.restartScanner()
+            return@Runnable
+        }
         rebuilds = 0
         rebuildLane("scanner heard nothing for ${BleRadio.DEAF_WINDOWS} windows")
     }

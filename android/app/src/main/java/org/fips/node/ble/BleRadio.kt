@@ -133,12 +133,13 @@ class BleRadio(context: Context) {
     private val scanNoPsmAddrs = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var scanSummaryTask: ScheduledFuture<*>? = null
 
-    /** Consecutive empty scan-summary windows. */
-    @Volatile private var emptyScanWindows = 0
+    /** Empty scan windows vs. a live link; see [DeafWatch]. Touched only
+     *  from the summary task and [restartScanner]. */
+    private val deafWatch = DeafWatch(DEAF_WINDOWS)
 
-    /** [onScannerDeaf] has fired for this deaf spell. Cleared only by a real
-     *  advert, so a place with nothing to hear asks once, not on a loop. */
-    @Volatile private var deafReported = false
+    /** Last time any channel read returned data (elapsedRealtime). A live
+     *  link counts as hearing even when the peer sends no adverts. */
+    @Volatile private var lastRxMs = 0L
 
     /** Re-arms a foreground scan every [SCAN_REFRESH_MINS]: Android quietly
      *  downgrades a scan left running past 30 min. */
@@ -156,8 +157,10 @@ class BleRadio(context: Context) {
 
     private class ScannedDevice(val device: BluetoothDevice, @Volatile var seenMs: Long)
 
-    /** Called (on the retry thread) once this radio's scanner has been deaf
-     *  for [DEAF_WINDOWS] windows. [BleLane] rebuilds the lane. */
+    /** Called (on the retry thread) when this radio's scanner has been deaf
+     *  for [DEAF_WINDOWS] windows AGAIN after a scanner-only restart, with no
+     *  live link. [BleLane] rebuilds the lane. The first deaf spell restarts
+     *  just the scanner, which keeps the listener and its PSM. */
     @Volatile
     var onScannerDeaf: (() -> Unit)? = null
 
@@ -428,7 +431,6 @@ class BleRadio(context: Context) {
         try {
             sc.startScan(filters, settings, cb)
             Log.i(TAG, "scanning for FIPS peers (${if (backgroundMode) "low-power" else "low-latency"})")
-            emptyScanWindows = 0
             scanSummaryTask = runCatching {
                 retryExec.scheduleWithFixedDelay(
                     { if (!stopped) runCatching { logScanSummary() } },
@@ -492,21 +494,34 @@ class BleRadio(context: Context) {
         val silent = scanNoPsmAddrs.minus(scanPsmAddrs)
         scanPsmAddrs.clear()
         scanNoPsmAddrs.clear()
-        if (withPsm == 0 && withoutPsm == 0) {
-            // A radio that advertises and listens but scans nothing is
-            // inbound-only: it never learns a peer's PSM, so never dials.
-            val empty = emptyScanWindows + 1
-            emptyScanWindows = empty
-            Log.w(TAG, "scan summary: 0 adverts in ${SCAN_SUMMARY_SECS}s (window $empty)")
-            if (empty >= DEAF_WINDOWS && !deafReported) {
-                deafReported = true
-                Log.w(TAG, "scanner deaf for $empty windows — asking for a lane rebuild")
-                onScannerDeaf?.invoke()
+        val adverts = withPsm + withoutPsm
+        val live = adverts == 0 && hasLiveLink()
+        val empty = deafWatch.emptyWindows + 1
+        when (deafWatch.onWindow(adverts, live)) {
+            DeafWatch.Verdict.HEARD -> Unit
+            DeafWatch.Verdict.LINKED -> {
+                // A linked peer (a locked iPhone, or any iPhone once connected)
+                // stops advertising. The link proves the radio works.
+                Log.i(TAG, "scan summary: 0 adverts in ${SCAN_SUMMARY_SECS}s, link live (${channels.size} ch) — not deaf")
+                return
             }
-            return
+            DeafWatch.Verdict.QUIET -> {
+                // A radio that advertises and listens but scans nothing is
+                // inbound-only: it never learns a peer's PSM, so never dials.
+                Log.w(TAG, "scan summary: 0 adverts in ${SCAN_SUMMARY_SECS}s (window $empty)")
+                return
+            }
+            DeafWatch.Verdict.RESTART_SCANNER -> {
+                Log.w(TAG, "scanner deaf for $empty windows, no live link — restarting the scanner only (listener stays on PSM $listenPsm)")
+                restartScanner()
+                return
+            }
+            DeafWatch.Verdict.REBUILD_LANE -> {
+                Log.w(TAG, "scanner still deaf for $empty windows after a scanner restart — asking for a lane rebuild")
+                onScannerDeaf?.invoke()
+                return
+            }
         }
-        emptyScanWindows = 0
-        deafReported = false
         val tail = if (silent.isEmpty()) "" else ", no PSM from ${silent.size}: ${silent.joinToString(" ")}"
         Log.i(
             TAG,
@@ -535,7 +550,24 @@ class BleRadio(context: Context) {
         scanSummaryTask = null
         scanRefreshTask?.cancel(false)
         scanRefreshTask = null
-        emptyScanWindows = 0
+    }
+
+    /** Any live link: an open channel, or a channel read in the last
+     *  summary window. */
+    fun hasLiveLink(): Boolean = DeafWatch.linkLive(
+        openChannels = channels.size,
+        lastRxMs = lastRxMs,
+        nowMs = SystemClock.elapsedRealtime(),
+        windowMs = SCAN_SUMMARY_SECS * 1000,
+    )
+
+    /** Stop and re-start only the scan. The L2CAP listener, its PSM, the
+     *  advert and every open channel stay as they are. */
+    fun restartScanner() {
+        if (stopped) return
+        deafWatch.scannerRestarted()
+        stopScanning()
+        startScanning()
     }
 
     fun closeChannel(chId: Long) {
@@ -697,6 +729,7 @@ class BleRadio(context: Context) {
                 val n = ins.read(buf)
                 if (n < 0) break // EOF
                 if (n == 0) continue
+                lastRxMs = SystemClock.elapsedRealtime()
                 noteBulk(chId, n)
                 // Waits while the core's queue is full; false means the
                 // channel is gone.
