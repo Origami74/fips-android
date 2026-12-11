@@ -53,12 +53,7 @@ impl SavedPeer {
 
 /// `udp/lan` or `udp/public`, for a `host:port`.
 pub fn lane_for(addr: &str) -> String {
-    let local = match addr.parse::<SocketAddr>() {
-        Ok(sa) => is_local(sa.ip()),
-        // "[fe80::1%wlan0]:4871" does not parse as a SocketAddr.
-        Err(_) => addr.starts_with("[fe80:") || addr.starts_with("[FE80:"),
-    };
-    let instance = if local {
+    let instance = if is_local_addr(addr) {
         LAN_UDP_INSTANCE
     } else {
         PUBLIC_UDP_INSTANCE
@@ -66,10 +61,25 @@ pub fn lane_for(addr: &str) -> String {
     format!("udp/{instance}")
 }
 
+/// Whether a `host:port` is on the local network: a private or link-local
+/// IPv4 (also as `[::ffff:a.b.c.d]`), or a link-local or ULA IPv6. A host
+/// name is not: it is resolved on the internet.
+pub fn is_local_addr(addr: &str) -> bool {
+    match addr.parse::<SocketAddr>() {
+        Ok(sa) => is_local(sa.ip()),
+        // "[fe80::1%wlan0]:4871" does not parse as a SocketAddr.
+        Err(_) => addr.starts_with("[fe80:") || addr.starts_with("[FE80:"),
+    }
+}
+
 fn is_local(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => {
+            // ApRadio hands IPv4 over as "[::ffff:a.b.c.d]".
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_local(IpAddr::V4(v4));
+            }
             let first = v6.segments()[0];
             (first & 0xffc0) == 0xfe80 || (first & 0xfe00) == 0xfc00
         }
@@ -244,6 +254,8 @@ mod tests {
         assert_eq!(lane_for("[fd12::1]:4871"), "udp/lan");
         assert_eq!(lane_for("203.0.113.7:2121"), "udp/public");
         assert_eq!(lane_for("node.example.org:2121"), "udp/public");
+        assert_eq!(lane_for("[::ffff:192.168.1.7]:4871"), "udp/lan");
+        assert_eq!(lane_for("[::ffff:203.0.113.7]:4871"), "udp/public");
     }
 
     #[test]
