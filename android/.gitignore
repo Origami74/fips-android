@@ -5,3 +5,4 @@ local.properties
 *.iml
 app/src/main/jniLibs/
 keystore.properties
+*.jks

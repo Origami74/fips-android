@@ -1,3 +1,4 @@
+import java.util.Properties
 import org.gradle.api.tasks.Exec
 
 plugins {
@@ -34,6 +35,21 @@ tasks.register<Exec>("buildRust") {
 tasks.matching { it.name in listOf("mergeDebugNativeLibs", "mergeReleaseNativeLibs") }
     .configureEach { dependsOn("buildRust") }
 
+// ---------------------------------------------------------------------------
+// Release signing: android/keystore.properties (gitignored) with storeFile,
+// storePassword, keyAlias and keyPassword, or the FIPS_RELEASE_* environment
+// variables the Release workflow sets. With neither, release builds are
+// unsigned.
+// ---------------------------------------------------------------------------
+val keystoreProps = Properties().apply {
+    rootProject.file("keystore.properties").takeIf { it.isFile }?.inputStream()?.use { load(it) }
+}
+
+fun signingProp(key: String, env: String): String? =
+    keystoreProps.getProperty(key) ?: System.getenv(env)
+
+val releaseStoreFile: String? = signingProp("storeFile", "FIPS_RELEASE_STORE_FILE")
+
 android {
     namespace = "org.fips.node"
     compileSdk = 36
@@ -42,13 +58,26 @@ android {
         applicationId = "org.fips.node"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        // The Release workflow sets both, from the tag.
+        versionCode = System.getenv("FIPS_VERSION_CODE")?.toIntOrNull() ?: 1
+        versionName = System.getenv("FIPS_VERSION_NAME") ?: "0.1.0"
         ndk { abiFilters += fipsAbis }
+    }
+
+    signingConfigs {
+        if (releaseStoreFile != null) {
+            create("release") {
+                storeFile = rootProject.file(releaseStoreFile)
+                storePassword = signingProp("storePassword", "FIPS_RELEASE_STORE_PASSWORD")
+                keyAlias = signingProp("keyAlias", "FIPS_RELEASE_KEY_ALIAS")
+                keyPassword = signingProp("keyPassword", "FIPS_RELEASE_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
