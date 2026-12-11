@@ -16,13 +16,15 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_usbAttachAccessory(
     _class: JClass,
     fd: jint,
 ) -> jboolean {
-    if fd < 0 {
-        return JNI_FALSE;
-    }
-    // SAFETY: Kotlin detached this descriptor and hands over sole ownership.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    crate::usb_bridge::attach_accessory(fd);
-    JNI_TRUE
+    crate::guard::guarded("usbAttachAccessory", JNI_FALSE, || {
+        if fd < 0 {
+            return JNI_FALSE;
+        }
+        // SAFETY: Kotlin detached this descriptor and hands over sole ownership.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        crate::usb_bridge::attach_accessory(fd);
+        JNI_TRUE
+    })
 }
 
 /// Kotlin opened a USB device this phone is host of (`UsbDeviceConnection`) and
@@ -35,13 +37,15 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_usbAttachHostDevice(
     _class: JClass,
     fd: jint,
 ) -> jboolean {
-    if fd < 0 {
-        return JNI_FALSE;
-    }
-    // SAFETY: Kotlin detached this descriptor and hands over sole ownership.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    crate::usb_bridge::attach_host_device(fd);
-    JNI_TRUE
+    crate::guard::guarded("usbAttachHostDevice", JNI_FALSE, || {
+        if fd < 0 {
+            return JNI_FALSE;
+        }
+        // SAFETY: Kotlin detached this descriptor and hands over sole ownership.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        crate::usb_bridge::attach_host_device(fd);
+        JNI_TRUE
+    })
 }
 
 /// Kotlin → Rust: the USB lane stopped. See [`crate::usb_bridge::drop_pending`].
@@ -50,5 +54,7 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_usbDropPending(
     _env: JNIEnv,
     _class: JClass,
 ) {
-    crate::usb_bridge::drop_pending();
+    crate::guard::guarded("usbDropPending", (), || {
+        crate::usb_bridge::drop_pending();
+    })
 }

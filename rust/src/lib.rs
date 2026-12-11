@@ -26,6 +26,8 @@
 pub mod bootstrap;
 pub mod config;
 pub mod core;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod guard;
 pub mod identity;
 pub mod lanes;
 mod node_hooks;
