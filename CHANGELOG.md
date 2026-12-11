@@ -25,6 +25,14 @@ The first release.
 - A test that reads the node's privacy settings back, so a fips update can't
   change them unnoticed. ([#6](https://github.com/Origami74/fips-android/pull/6))
 
+### Changed
+
+- **Peers found on the local network are dialled only at local addresses.**
+  A name found nearby can no longer make the app dial out to the internet:
+  it dials link-local, private and unique-local addresses, and ones inside
+  the Wi-Fi's own subnets (no wider than /16 or /48). Refused addresses are
+  logged at debug level. ([#9](https://github.com/Origami74/fips-android/pull/9))
+
 ### Fixed
 
 - **A linked iPhone no longer loses its Bluetooth link after two minutes.** An

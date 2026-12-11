@@ -64,6 +64,22 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_awarePeerFound(
     crate::platform_peers::push(&npub, &addr, &transport);
 }
 
+/// Kotlin → Rust: the Wi-Fi's own subnets, comma-separated `addr/prefix`
+/// from its `LinkProperties` (`"100.64.12.7/20,2001:db8:1::5/64"`), or empty
+/// when Wi-Fi is down. A found peer inside one is dialled even when its
+/// address is not private; see [`crate::platform_peers::set_lan_subnets`].
+#[no_mangle]
+pub extern "system" fn Java_org_fips_node_core_NativeCore_setLanSubnets(
+    mut env: JNIEnv,
+    _class: JClass,
+    subnets: JString,
+) {
+    let Some(list) = jstring(&mut env, &subnets) else {
+        return;
+    };
+    crate::platform_peers::set_lan_subnets(&list);
+}
+
 /// Kotlin observed the Wi-Fi Aware data path to `npub` go away.
 ///
 /// **Nothing is told to the node, deliberately.** This used to call fips's

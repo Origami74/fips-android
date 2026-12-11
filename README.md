@@ -74,7 +74,9 @@ JNI names, and one node service in place of Myco's one service per radio.
 To bring over a fix, diff the two files. What differs on purpose:
 
 - **LAN:** holds a multicast lock while browsing, retries a browse that failed
-  to start, and keeps dialling a peer that has only one address.
+  to start, and keeps dialling a peer that has only one address. The core
+  dials a found peer only at a local address or one inside the Wi-Fi's
+  on-link subnets, since anyone on the Wi-Fi can write an advert.
 - **Wi-Fi Aware:** all its work runs on one thread, and a refused permission
   stops a data path instead of crashing the app.
 - **Bluetooth:** the node can ask for a fresh radio after it restarts, and a
