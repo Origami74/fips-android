@@ -125,7 +125,7 @@ class MainActivity : ComponentActivity() {
                     )
                     else -> HomeScreen(
                         status = status,
-                        onToggle = { on -> if (on) switchedOn() else Node.set(this, false) },
+                        onToggle = { on -> if (on) switchedOn() else flip(false) },
                         onPeers = { page = "peers" },
                         onLanes = { page = "lanes" },
                         onApps = { page = "apps" },
@@ -161,7 +161,17 @@ class MainActivity : ComponentActivity() {
             }
             Setup.markDone(this)
         }
-        Node.set(this, true)
+        flip(true)
+    }
+
+    /** The user's switch: the node goes on or off, with its vibration. Only
+     *  here, so a start the user didn't ask for (a reboot, an update, a
+     *  restart) stays still; and once, however often the button is tapped. */
+    private fun flip(on: Boolean) {
+        if (Node.setupError == null && Node.wantedOn(this) != on) {
+            NodeHaptics.play(this, on)
+        }
+        Node.set(this, on)
     }
 
     /** One card's Allow: Android's own prompt. */
@@ -183,7 +193,7 @@ class MainActivity : ComponentActivity() {
         setup = null
         Setup.markDone(this)
         lanesRev++
-        Node.set(this, true)
+        flip(true)
     }
 
     // ---- lanes ----

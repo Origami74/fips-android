@@ -34,8 +34,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -142,7 +140,6 @@ private fun Banner(text: String) {
 
 @Composable
 private fun PowerButton(on: Boolean, changing: Boolean, stopping: Boolean, onClick: () -> Unit) {
-    val haptics = LocalHapticFeedback.current
     val ring by animateColorAsState(if (on || changing) Look.cyan else Look.border, tween(200), label = "ring")
     val glyph by animateColorAsState(if (on) Look.cyanBright else Look.textQuiet, tween(200), label = "glyph")
     Box(
@@ -151,10 +148,8 @@ private fun PowerButton(on: Boolean, changing: Boolean, stopping: Boolean, onCli
             .clip(CircleShape)
             .background(Look.page.copy(alpha = 0.85f))
             .border(5.dp, ring, CircleShape)
-            .clickable(enabled = !changing, role = Role.Switch) {
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                onClick()
-            }
+            // No touch tick here: the switch has its own vibration (NodeHaptics).
+            .clickable(enabled = !changing, role = Role.Switch, onClick = onClick)
             .semantics {
                 contentDescription = if (on) "Turn FIPS off" else "Turn FIPS on"
                 stateDescription = when {
