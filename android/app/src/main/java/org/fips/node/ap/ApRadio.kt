@@ -2,6 +2,7 @@ package org.fips.node.ap
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -82,6 +83,11 @@ class ApRadio private constructor(private val context: Context) {
 
     /** Live infrastructure Wi-Fi networks (usually 0 or 1). */
     private val wifiNets = HashSet<Network>()
+
+    /** Each live Wi-Fi network's own subnets (`addr/prefix`), from its
+     *  LinkProperties. Handed to the core, which dials a found peer at an
+     *  address that is not private only if it sits inside one of them. */
+    private val wifiSubnets = HashMap<Network, List<String>>()
 
     /** mDNS instance name → npub, learned at resolve time (a lost event
      *  carries only the instance name). */
@@ -183,6 +189,13 @@ class ApRadio private constructor(private val context: Context) {
             publishWifi()
         }
 
+        override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+            val subnets = lp.linkAddresses.mapNotNull { la ->
+                la.address.hostAddress?.substringBefore('%')?.let { "$it/${la.prefixLength}" }
+            }
+            if (wifiSubnets.put(network, subnets) != subnets) pushSubnets()
+        }
+
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
             currentSsid(caps)?.let { ssid = it }
             publishWifi()
@@ -191,6 +204,7 @@ class ApRadio private constructor(private val context: Context) {
         override fun onLost(network: Network) {
             val wasPinned = udpPin.clearTarget(network)
             val removed = wifiNets.remove(network)
+            if (wifiSubnets.remove(network) != null) pushSubnets()
             // Two Wi-Fi networks (dual-STA): losing the pinned one would leave
             // the socket marked to a dead network; move it to one still up.
             if (wasPinned) wifiNets.firstOrNull()?.let { udpPin.bindTo(it) }
@@ -626,6 +640,11 @@ class ApRadio private constructor(private val context: Context) {
         NativeCore.awarePeerFound(npub, addr, LANE)
         pushed[npub] = addr
         lastPushMs[npub] = now
+    }
+
+    private fun pushSubnets() {
+        val all = wifiSubnets.values.flatten().distinct()
+        NativeCore.setLanSubnets(all.joinToString(","))
     }
 
     /** True once the core reports an authenticated session with `npub`. */

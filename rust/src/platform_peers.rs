@@ -31,6 +31,7 @@
 //! kill a live BLE session to the same peer and suppress its reconnect.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -105,13 +106,108 @@ fn take_rx() -> Option<Receiver<PlatformPeer>> {
     queue().rx.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// Narrowest subnet taken from the Wi-Fi's own addresses. A wider one would
+/// let a misconfigured or hostile network open most of the internet again.
+const MIN_V4_PREFIX: u8 = 16;
+const MIN_V6_PREFIX: u8 = 48;
+
+/// The Wi-Fi's own subnets, from its `LinkProperties`. An address inside one
+/// is on our link even when it is a public or CGNAT IPv4 or a global IPv6.
+static LAN_SUBNETS: Mutex<Vec<(IpAddr, u8)>> = Mutex::new(Vec::new());
+
+/// Replace the Wi-Fi's subnets with `list`, comma-separated `addr/prefix`
+/// (`"100.64.12.7/20,2001:db8:1::5/64"`). Entries that do not parse, and ones
+/// wider than [`MIN_V4_PREFIX`] / [`MIN_V6_PREFIX`], are dropped. An empty
+/// list clears them, as when Wi-Fi goes down.
+pub fn set_lan_subnets(list: &str) {
+    let parsed = parse_subnets(list);
+    tracing::debug!(subnets = ?parsed, "Wi-Fi subnets for the LAN address gate");
+    *LAN_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()) = parsed;
+}
+
+fn lan_subnets() -> Vec<(IpAddr, u8)> {
+    LAN_SUBNETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn parse_subnets(list: &str) -> Vec<(IpAddr, u8)> {
+    list.split(',')
+        .filter_map(|s| {
+            let (ip, len) = s.trim().split_once('/')?;
+            let ip = ip.parse::<IpAddr>().ok()?;
+            let len = len.parse::<u8>().ok()?;
+            let ok = match ip {
+                IpAddr::V4(_) => (MIN_V4_PREFIX..=32).contains(&len),
+                IpAddr::V6(_) => (MIN_V6_PREFIX..=128).contains(&len),
+            };
+            ok.then_some((ip, len))
+        })
+        .collect()
+}
+
+fn unmap(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// Whether `address` may be dialled: local by [`crate::config::is_local_addr`],
+/// or inside one of the Wi-Fi's own `subnets`. Android 13 and older resolve an
+/// advert to one address only, so on a network with public or CGNAT IPv4 or
+/// global IPv6 the local check alone would leave that neighbour unreachable.
+fn is_dialable(address: &str, subnets: &[(IpAddr, u8)]) -> bool {
+    if crate::config::is_local_addr(address) {
+        return true;
+    }
+    let Ok(sa) = address.parse::<SocketAddr>() else {
+        return false; // a host name, resolved on the internet
+    };
+    let ip = unmap(sa.ip());
+    subnets.iter().any(|&(net, len)| in_subnet(ip, net, len))
+}
+
+fn in_subnet(ip: IpAddr, net: IpAddr, len: u8) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+            u32::from(a) & mask == u32::from(n) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
+            u128::from(a) & mask == u128::from(n) & mask
+        }
+        _ => false,
+    }
+}
+
 /// Enqueue a platform-discovered peer. Never blocks; safe from any thread,
 /// including one with no tokio runtime.
 ///
+/// Only a local address is accepted ([`crate::config::is_local_addr`]), or
+/// one inside the Wi-Fi's own subnets ([`set_lan_subnets`]); a refusal is
+/// logged at debug level. An
+/// mDNS advert or Aware service-info is unauthenticated, and `ApRadio` passes
+/// on any IPv4 and global IPv6 it lists, so without this anyone on the same
+/// Wi-Fi could make the phone send handshakes to any host on the internet.
+/// It sits here, not in Kotlin, so no lane can skip it.
+///
 /// Returns whether it was accepted, for logging only — no caller can do
-/// anything useful with a rejection, and both rejection reasons (suppressed as
-/// a duplicate, or queue full) are expected traffic rather than faults.
+/// anything useful with a rejection, and every rejection reason (not local,
+/// suppressed as a duplicate, or queue full) is expected traffic rather than
+/// a fault.
 pub fn push(npub: &str, address: &str, transport: &str) -> bool {
+    if !is_dialable(address, &lan_subnets()) {
+        tracing::debug!(
+            %npub,
+            %address,
+            %transport,
+            "platform peer refused: address is not on the local network"
+        );
+        return false;
+    }
     let key = (npub.to_string(), address.to_string());
     {
         let mut last = queue().last_push.lock().unwrap_or_else(|e| e.into_inner());
@@ -207,6 +303,64 @@ mod tests {
             out.push(p);
         }
         out
+    }
+
+    /// Refusals only: they never reach the queue, so this cannot race the
+    /// queue test below for its contents.
+    #[test]
+    fn only_local_addresses_are_dialled() {
+        for addr in [
+            "[::ffff:203.0.113.7]:4871", // public IPv4, as ApRadio sends it
+            "203.0.113.7:4871",
+            "[2001:db8::7]:4871", // global IPv6
+            "node.example.org:4871",
+        ] {
+            assert!(!push("npub1gate", addr, "udp/lan"), "{addr} is not local");
+        }
+        for addr in [
+            "[::ffff:192.168.1.7]:4871", // private IPv4, as ApRadio sends it
+            "[::ffff:169.254.3.4]:4871",
+            "10.0.0.7:4871",
+            "[fe80::1%3]:4871",
+            "[fe80::1%wlan0]:4871",
+        ] {
+            assert!(crate::config::is_local_addr(addr), "{addr} is local");
+        }
+    }
+
+    #[test]
+    fn addresses_in_the_wifi_subnets_are_dialled() {
+        // A network handing out CGNAT IPv4 and global IPv6. Android 13 and
+        // older resolve an advert to one address, which may be either.
+        let subnets = parse_subnets("100.64.12.7/20, 2001:db8:1::5/64, fe80::1/64");
+        for addr in [
+            "[::ffff:100.64.9.3]:4871",
+            "100.64.15.255:4871",
+            "[2001:db8:1::77]:4871",
+        ] {
+            assert!(is_dialable(addr, &subnets), "{addr} is on the Wi-Fi");
+            assert!(!is_dialable(addr, &[]), "{addr} needs the subnet");
+        }
+        for addr in [
+            "[::ffff:100.64.16.1]:4871", // next /20
+            "[2001:db8:2::77]:4871",
+            "[::ffff:203.0.113.7]:4871",
+            "node.example.org:4871",
+        ] {
+            assert!(!is_dialable(addr, &subnets), "{addr} is not on the Wi-Fi");
+        }
+        // Local addresses need no subnet.
+        assert!(is_dialable("[::ffff:192.168.1.7]:4871", &[]));
+    }
+
+    #[test]
+    fn wide_or_broken_subnets_are_ignored() {
+        assert!(parse_subnets("203.0.0.1/8,2001:db8::1/32,junk,10.0.0.1/33").is_empty());
+        assert_eq!(
+            parse_subnets("100.64.12.7/20"),
+            vec![("100.64.12.7".parse().unwrap(), 20)],
+        );
+        assert!(parse_subnets("").is_empty());
     }
 
     #[tokio::test]
