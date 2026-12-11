@@ -8,6 +8,7 @@
 //!   handed to the running node over its control socket.
 //! - [`core`] — the node's lifecycle on one runtime, its status, and the
 //!   share hub other apps attach to.
+//! - [`guard`] — catches a panic before it crosses JNI and aborts the app.
 //!
 //! The node runs with an app-owned TUN and no VPN. Its packets go through a
 //! [`fips_host::tun::Bridge`] to this app's own netstack (which answers
@@ -18,6 +19,7 @@
 pub mod bootstrap;
 pub mod config;
 pub mod core;
+pub mod guard;
 pub mod identity;
 pub mod peers;
 pub mod radios;
