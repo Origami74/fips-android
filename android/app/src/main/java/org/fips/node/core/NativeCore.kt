@@ -63,6 +63,11 @@ internal object NativeCore {
      *  from. */
     external fun awarePeerFound(npub: String, addr: String, lane: String)
 
+    /** The Wi-Fi's own subnets, comma-separated `addr/prefix` from its
+     *  LinkProperties, or empty when Wi-Fi is down. The core dials a LAN
+     *  peer at an address that is not private only if it sits inside one. */
+    external fun setLanSubnets(subnets: String)
+
     /** Aware data path to `npub` lost. Only logged: see the Rust side for why
      *  the node is not told. */
     external fun awarePeerLost(npub: String, lane: String)
