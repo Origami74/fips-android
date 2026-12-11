@@ -11,6 +11,10 @@
 //! full, and a repeat of the same `(npub, address)` inside
 //! [`REPUSH_SUPPRESSION`] is dropped, since mDNS re-reports a peer often and
 //! each `connect` is a dial.
+//!
+//! Only local addresses are taken (see [`crate::config::is_local_addr`]):
+//! the advert is unauthenticated, so this is checked here, in one place no
+//! platform code can skip.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,6 +67,14 @@ impl Queue {
     }
 
     fn push(&self, npub: &str, address: &str, transport: &str) -> bool {
+        // An mDNS advert is unauthenticated: anyone on the Wi-Fi can list any
+        // address in it. A found peer is a neighbour, so only a local address
+        // is dialled; anything else would let a stranger on the LAN make this
+        // phone send handshakes to a host of their choosing on the internet.
+        if !crate::config::is_local_addr(address) {
+            tracing::warn!(%address, "ignoring a found peer at a non-local address");
+            return false;
+        }
         let key = (npub.to_string(), address.to_string());
         {
             let mut last = self.last_push.lock().unwrap_or_else(|e| e.into_inner());
@@ -172,5 +184,36 @@ mod tests {
         }
         assert_eq!(taken, QUEUE_CAP, "full means dropped, not blocked");
         assert_eq!(drain_now(&mut rx).len(), taken);
+    }
+
+    /// The LAN browser passes on whatever addresses an advert lists. Only
+    /// local ones may become a dial.
+    #[test]
+    fn only_local_addresses_are_dialled() {
+        let q = Queue::new();
+        let mut rx = q.rx.lock().unwrap().take().unwrap();
+
+        for local in [
+            "[fe80::1%3]:4871",
+            "[::ffff:192.168.1.7]:4871",
+            "[::ffff:10.0.0.7]:4871",
+            "[::ffff:169.254.3.4]:4871",
+            "[fd12:3456::1]:4871",
+        ] {
+            assert!(q.push("npub1a", local, "udp/lan"), "{local} is a neighbour");
+        }
+        for remote in [
+            "[::ffff:203.0.113.7]:4871",
+            "[2001:db8::7]:4871",
+            "203.0.113.7:4871",
+            "node.example.org:4871",
+        ] {
+            assert!(
+                !q.push("npub1a", remote, "udp/lan"),
+                "{remote} is not on this LAN"
+            );
+        }
+        let got = drain_now(&mut rx);
+        assert_eq!(got.len(), 5, "only the local addresses were queued");
     }
 }
