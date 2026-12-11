@@ -125,6 +125,8 @@ class BleRadio(context: Context) {
 
     /** PSMs read over GATT from peers whose advert carried none (Apple). */
     private val gattPsm = GattPsm { SystemClock.elapsedRealtime() }
+    /** Peers a held dial was logged for, so the core's retries log once. */
+    private val heldDialLogged = ConcurrentHashMap.newKeySet<String>()
 
     /** GATT reads in flight, by MAC, so [shutdown] can close them. */
     private val psmReads = ConcurrentHashMap<String, BluetoothGatt>()
@@ -430,6 +432,19 @@ class BleRadio(context: Context) {
                 return
             }
         }
+        // An Apple listener (no PSM in its advert) dialled at a PSM it was not
+        // read to have: the core's fallback for an address it learned from an
+        // inbound link. That port is never the right one, and the attempt
+        // would take an LE connection from the GATT read that finds the real
+        // one. Answer at once and read instead; the next sighting carries it.
+        val mac = addr.substringAfter('/', addr)
+        if (gattPsm.holdDial(mac, psm)) {
+            if (heldDialLogged.add(mac)) Log.i(TAG, "holding dial to $addr at psm $psm until its PSM is read over GATT")
+            scannedDevices[mac]?.device?.let { readPsmOverGatt(it) }
+            failDial(connectId, addr)
+            return
+        }
+        heldDialLogged.remove(mac)
         val submitted = runCatching { io.execute { dial(connectId, addr, psm) } }
         if (submitted.isFailure) {
             // The pool was shut down underneath this call, so the dial will
@@ -755,6 +770,7 @@ class BleRadio(context: Context) {
         // No PSM in the advert: an Apple listener (CoreBluetooth cannot
         // advertise service data) serves it over GATT instead. Use a recent
         // read, or start one; the peer's next sighting then carries it.
+        gattPsm.sighted(result.device.address, psm)
         if (psm == 0) {
             psm = gattPsm.keptPsm(result.device.address)
             if (psm == 0) readPsmOverGatt(result.device)

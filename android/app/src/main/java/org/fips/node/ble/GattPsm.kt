@@ -37,6 +37,35 @@ class GattPsm(private val now: () -> Long) {
     private val inFlight = HashSet<String>()
     private val retryAfter = HashMap<String, Retry>()
 
+    /** Peers last seen advertising the FIPS UUID with no PSM (Apple), and
+     *  when: their listener is only known from a GATT read. */
+    private val noAdvertPsm = HashMap<String, Long>()
+
+    /** [addr] was just seen; [advertPsm] is the PSM its advert carried, or 0. */
+    @Synchronized
+    fun sighted(addr: String, advertPsm: Int) {
+        if (advertPsm > 0) {
+            noAdvertPsm.remove(addr)
+            return
+        }
+        if (noAdvertPsm.size >= MAX_ENTRIES && addr !in noAdvertPsm) {
+            noAdvertPsm.entries.minByOrNull { it.value }?.let { noAdvertPsm.remove(it.key) }
+        }
+        noAdvertPsm[addr] = now()
+    }
+
+    /**
+     * Whether a dial of [addr] at [psm] should be held back: the peer
+     * advertises no PSM, and [psm] is not the one read from it. The core
+     * dials such a peer at its configured fallback (it learned the address
+     * from an inbound link, not an advert), which can never be the port an
+     * Apple listener was given, and each of those dials takes an LE
+     * connection attempt away from the read that would find the real one.
+     */
+    @Synchronized
+    fun holdDial(addr: String, psm: Int): Boolean =
+        addr in noAdvertPsm && keptPsm(addr) != psm
+
     /** The PSM read for [addr] within [FRESH_MS], else 0. */
     @Synchronized
     fun keptPsm(addr: String): Int {
@@ -109,6 +138,7 @@ class GattPsm(private val now: () -> Long) {
         kept.clear()
         inFlight.clear()
         retryAfter.clear()
+        noAdvertPsm.clear()
     }
 
     private fun backOff(addr: String, ms: Long, failures: Int = retryAfter[addr]?.failures ?: 0) {

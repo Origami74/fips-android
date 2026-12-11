@@ -136,4 +136,21 @@ class GattPsmTest {
         t += GattPsm.RETRY_BACKOFF_MS
         assertTrue("back to 15 s after a success", g.claim("busy"))
     }
+
+    @Test fun dialOfAnAppleListenerWaitsForTheRead() {
+        g.sighted("mac", 0)
+        assertTrue("fallback PSM to a peer whose PSM is unread is held", g.holdDial("mac", 0x0085))
+        assertTrue(g.claim("mac")); g.succeeded("mac", 0x00C0)
+        assertFalse("the read PSM goes out", g.holdDial("mac", 0x00C0))
+        assertTrue("a stale fallback still does not", g.holdDial("mac", 0x0085))
+    }
+
+    @Test fun peersThatAdvertiseAPsmAreNeverHeld() {
+        assertFalse("never seen: not ours to judge", g.holdDial("x", 0x0085))
+        g.sighted("android", 0x00C1)
+        assertFalse(g.holdDial("android", 0x00C1))
+        g.sighted("late", 0)
+        g.sighted("late", 0x00C1)
+        assertFalse("an advert with a PSM clears the mark", g.holdDial("late", 0x00C1))
+    }
 }
