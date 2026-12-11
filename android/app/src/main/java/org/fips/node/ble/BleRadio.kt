@@ -821,11 +821,18 @@ class BleRadio(context: Context) {
             // nothing is inbound-only: it can never learn a peer's PSM, so
             // every dial it makes falls back to the configured default and
             // fails. That is invisible unless it is said out loud.
-            val empty = BleHealth.emptyScanWindows + 1
-            BleHealth.emptyScanWindows = empty
+            val window = DeafWatch.silentWindow(BleHealth.emptyScanWindows, channels.size, deafReported, DEAF_WINDOWS)
+            BleHealth.emptyScanWindows = window.empty
+            if (window.linked) {
+                // A peer we are linked to may stop advertising (an iPhone
+                // does); the open channel proves the radio works. See [DeafWatch].
+                Log.i(TAG, "scan summary: 0 adverts in ${secs}s, ${channels.size} live link(s) — not deaf")
+                return
+            }
+            val empty = window.empty
             if (empty >= SILENT_WINDOWS_BEFORE_ALARM) BleHealth.scannerConfirmedSilent = true
             Log.w(TAG, "scan summary: 0 adverts in ${secs}s — scanner produced nothing (window $empty)")
-            if (empty >= DEAF_WINDOWS && !deafReported) {
+            if (window.askRebuild) {
                 deafReported = true
                 Log.w(TAG, "scanner deaf for $empty windows — asking for a lane rebuild")
                 onScannerDeaf?.invoke()
