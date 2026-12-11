@@ -727,7 +727,7 @@ mod tests {
     async fn queued_burst_is_drained_in_order_with_one_poll() {
         let _serial = TEST_LOCK.lock().await;
         let scope = PumpScope::new();
-        let (bridge, pump) = (&scope.bridge, &*scope.pump);
+        let bridge = &scope.bridge;
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(256);
         let (_in_tx, in_rx) = std::sync::mpsc::channel();
         bridge.install(out_tx, in_rx, 1143);
