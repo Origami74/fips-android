@@ -79,6 +79,7 @@ To bring over a fix, diff the two files. What differs on purpose:
   stops a data path instead of crashing the app.
 - **Bluetooth:** the node can ask for a fresh radio after it restarts, and a
   failing channel doesn't end the accept loop. Advertised names aren't read.
+  A peer whose advert carries no PSM (an iPhone or Mac) has it read over GATT.
 - **USB:** switching the lane off drops its links.
 - **VPN:** no HTTP or SOCKS exit.
 
