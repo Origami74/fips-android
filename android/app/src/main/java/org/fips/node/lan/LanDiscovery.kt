@@ -41,6 +41,9 @@ import java.net.InetAddress
  *   never re-reports them.
  * - A lapsed advert never tells the node a peer is gone; its own liveness
  *   check does that.
+ * - At most [NearbyLimits.MAX_FOLLOWED] service names are followed at once,
+ *   and a lost name takes its state with it, so a flood of adverts cannot
+ *   grow memory or the resolve queue without bound.
  *
  * Runs on its own thread; [start] and [stop] can be called from any thread.
  */
@@ -177,6 +180,7 @@ class LanDiscovery private constructor(private val context: Context) {
             override fun onServiceFound(info: NsdServiceInfo) {
                 handler.post {
                     if (browse !== this) return@post
+                    if (!NearbyLimits.roomFor(found.keys, info.serviceName)) return@post
                     found[info.serviceName] = info
                     queueResolve(info)
                     pumpResolve()
@@ -185,8 +189,9 @@ class LanDiscovery private constructor(private val context: Context) {
 
             override fun onServiceLost(info: NsdServiceInfo) {
                 // Not told to the node: NSD drops live services routinely, and
-                // the node's own liveness check ends a dead link.
-                handler.post { found.remove(info.serviceName) }
+                // the node's own liveness check ends a dead link. Only our own
+                // state goes; rediscovery finds a live one again.
+                handler.post { lost(info.serviceName) }
             }
 
             override fun onDiscoveryStopped(serviceType: String) {}
@@ -234,7 +239,7 @@ class LanDiscovery private constructor(private val context: Context) {
                     if (gen != resolveGen) return@post
                     handler.removeCallbacks(resolveTimeout)
                     resolving = null
-                    resolved(info)
+                    resolved(next.serviceName, info)
                     pumpResolve()
                 }
             }
@@ -255,12 +260,31 @@ class LanDiscovery private constructor(private val context: Context) {
         })
     }
 
-    private fun resolved(info: NsdServiceInfo) {
+    private fun lost(service: String) {
+        found.remove(service)
+        resolveQueue.removeAll { it.serviceName == service }
+        NearbyLimits.forget(service, npubByService)?.let(::dropDialState)
+    }
+
+    private fun dropDialState(npub: String) {
+        candidates.remove(npub)
+        candidateIdx.remove(npub)
+        pushed.remove(npub)
+    }
+
+    private fun resolved(service: String, info: NsdServiceInfo) {
+        // Lost while it was resolving: following it again waits for rediscovery.
+        if (service !in found) return
         val npub = info.attributes["npub"]?.toString(Charsets.UTF_8)?.takeIf { it.startsWith("npub1") } ?: return
         if (npub == ownNpub()) return
         val addrs = dialable(info)
         if (addrs.isEmpty()) return
-        npubByService[info.serviceName] = npub
+        // A name that now carries another npub: the old one's state goes, so
+        // one name re-announced with new npubs cannot grow the maps either.
+        if (npubByService[service].let { it != null && it != npub }) {
+            NearbyLimits.forget(service, npubByService)?.let(::dropDialState)
+        }
+        npubByService[service] = npub
         if (candidates.put(npub, addrs) != addrs) candidateIdx[npub] = 0
         push(npub)
     }
