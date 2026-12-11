@@ -22,3 +22,5 @@ The first release.
 - **Other apps can use the node**, with the user's permission, through the
   client library in `android/client`.
 - **A VPN for apps that don't know FIPS**, off by default.
+- **DNS override**, off by default: the VPN's DNS goes to servers on the
+  mesh, picked by npub, and fails closed when none answers.

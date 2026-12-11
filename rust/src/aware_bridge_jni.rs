@@ -167,6 +167,23 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_setUpstreamDns(
     crate::jni_abi::set_upstream_dns(parsed);
 }
 
+/// Kotlin → Rust: the DNS servers, npubs comma-separated, in order; `""` for
+/// none. With any set, non-`.fips` queries go to them over the mesh and are
+/// dropped, never sent to the network's resolvers, when none answers
+/// ([`crate::dns_override`]).
+#[no_mangle]
+pub extern "system" fn Java_org_fips_node_core_NativeCore_setDnsOverride(
+    mut env: JNIEnv,
+    _class: JClass,
+    npubs: JString,
+) {
+    let Some(list) = jstring(&mut env, &npubs) else {
+        return;
+    };
+    let npubs: Vec<&str> = list.split(',').collect();
+    crate::jni_abi::set_dns_override(&npubs);
+}
+
 /// Rust → Kotlin: the raw socket fd of the UDP transport carrying `lane`, once
 /// it has opened and if it is newer than `since_version`. Blocks up to
 /// `timeout_ms`.
