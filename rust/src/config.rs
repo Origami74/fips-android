@@ -265,4 +265,87 @@ mod tests {
         let node = build_node(dir.path()).unwrap();
         assert!(node.npub().starts_with("npub1"));
     }
+
+    /// The privacy settings, read back from the node `build_node` makes.
+    /// fips's defaults can change on any bump, and most of these are
+    /// defaults this file leans on rather than sets. If one flips, this
+    /// fails before a phone starts publishing where it is.
+    #[test]
+    fn the_node_never_publishes_where_the_phone_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let npub = fips::Identity::generate().npub();
+        save_peers(
+            dir.path(),
+            &[check_peer(&npub, "203.0.113.7:2121").unwrap()],
+        )
+        .unwrap();
+        let node = build_node(dir.path()).unwrap();
+        let config = node.config();
+
+        // Nostr is read-only: bootstrap adverts in, nothing out.
+        let nostr = &config.node.rendezvous.nostr;
+        assert!(!nostr.advertise, "the phone must not post a Nostr advert");
+        assert!(
+            matches!(
+                nostr.policy,
+                fips::config::NostrRendezvousPolicy::ConfiguredOnly
+            ),
+            "advert-derived dials must stay limited to the configured peers"
+        );
+        assert!(
+            !nostr.share_local_candidates,
+            "LAN addresses must not go into Nostr signalling"
+        );
+
+        // The app runs its own mDNS (ApRadio); fips's must stay off.
+        assert!(
+            !config.node.rendezvous.lan.enabled,
+            "fips's own mDNS must stay off"
+        );
+
+        // No transport is advertised or claims a public address.
+        let udp: Vec<_> = config.transports.udp.iter().collect();
+        assert!(!udp.is_empty());
+        for (name, lane) in udp {
+            assert!(
+                !lane.advertise_on_nostr(),
+                "udp/{name:?} advertised on Nostr"
+            );
+            assert!(!lane.is_public(), "udp/{name:?} marked public");
+            assert!(
+                lane.external_addr.is_none(),
+                "udp/{name:?} has an external_addr"
+            );
+        }
+        for (name, lane) in config.transports.tcp.iter() {
+            assert!(
+                !lane.advertise_on_nostr(),
+                "tcp/{name:?} advertised on Nostr"
+            );
+            assert!(
+                lane.external_addr.is_none(),
+                "tcp/{name:?} has an external_addr"
+            );
+            assert!(lane.bind_addr.is_none(), "tcp/{name:?} listens");
+        }
+
+        // The internet lane dials out and accepts nothing.
+        let public = config
+            .transports
+            .udp
+            .iter()
+            .find(|(name, _)| *name == Some(PUBLIC_UDP_INSTANCE))
+            .map(|(_, lane)| lane)
+            .expect("the internet lane is configured");
+        assert!(public.outbound_only(), "udp/public must be outbound only");
+
+        // The .fips responder answers this device only.
+        let dns_ip: IpAddr = config
+            .dns
+            .bind_addr()
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse()
+            .expect("the DNS bind address is an IP");
+        assert!(dns_ip.is_loopback(), "DNS must bind loopback, got {dns_ip}");
+    }
 }
