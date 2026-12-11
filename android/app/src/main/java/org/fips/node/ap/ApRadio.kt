@@ -92,7 +92,7 @@ class ApRadio private constructor(private val context: Context) {
      *  records it holds — here, AAAA only, no A — and a service already found
      *  is never announced again by the browse, so without this the partial
      *  address set would be the only one Myco ever dialled. */
-    private val found = HashMap<String, NsdServiceInfo>()
+    private val found = LinkedHashMap<String, NsdServiceInfo>()
 
     /** npub → when its last address was pushed. A pushed address is a dial
      *  the core runs to its 30s handshake timeout, and a second address
@@ -292,11 +292,23 @@ class ApRadio private constructor(private val context: Context) {
                     if (browseListener !== this) return@post
                     // Adverts are unauthenticated: a flood of names must not
                     // grow every map below without bound. See [NearbyLimits].
-                    if (!NearbyLimits.roomFor(found.keys, info.serviceName)) {
-                        Log.w(TAG, "following ${NearbyLimits.MAX_FOLLOWED} names already; ignoring ${info.serviceName}")
-                        return@post
+                    // Oldest first, so a name still announcing is kept.
+                    val live by lazy { connectedNpubs() }
+                    val admission = NearbyLimits.admit(found.keys, info.serviceName) { name ->
+                        npubByService[name]?.let { it in live } == true
                     }
-                    found[info.serviceName] = info
+                    when (admission) {
+                        is NearbyLimits.Admission.Evict -> {
+                            Log.i(TAG, "following ${NearbyLimits.MAX_FOLLOWED} names; dropping ${admission.name} for ${info.serviceName}")
+                            serviceLost(admission.name)
+                        }
+                        NearbyLimits.Admission.Full -> {
+                            Log.w(TAG, "all ${NearbyLimits.MAX_FOLLOWED} names have a session; ignoring ${info.serviceName}")
+                            return@post
+                        }
+                        NearbyLimits.Admission.Room -> Unit
+                    }
+                    NearbyLimits.seen(found, info.serviceName, info)
                     queueResolve(info)
                     pumpResolve()
                 }
@@ -638,6 +650,11 @@ class ApRadio private constructor(private val context: Context) {
         pushed[npub] = addr
         lastPushMs[npub] = now
     }
+
+    /** Every npub the core reports an authenticated session with. */
+    private fun connectedNpubs(): Set<String> = runCatching {
+        NodeStatus.parse(FipsNative.status()).peers.filter { it.connected }.map { it.npub }.toSet()
+    }.getOrDefault(emptySet())
 
     /** True once the core reports an authenticated session with `npub`. */
     private fun connected(npub: String): Boolean = runCatching {

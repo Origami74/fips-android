@@ -8,18 +8,48 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NearbyLimitsTest {
+    /** How ApRadio fills `found`: admit, drop what it says, then mark seen. */
+    private fun find(found: LinkedHashMap<String, Unit>, name: String, live: Set<String>): Boolean {
+        when (val a = NearbyLimits.admit(found.keys, name) { it in live }) {
+            is NearbyLimits.Admission.Evict -> found.remove(a.name)
+            NearbyLimits.Admission.Full -> return false
+            NearbyLimits.Admission.Room -> Unit
+        }
+        NearbyLimits.seen(found, name, Unit)
+        return true
+    }
+
     @Test
-    fun aFloodOfNamesIsCapped() {
-        // How ApRadio fills `found`: one name per browse hit, if there is room.
-        val found = HashSet<String>()
-        repeat(MAX_FOLLOWED * 10) { i -> if (NearbyLimits.roomFor(found, "flood-$i")) found.add("flood-$i") }
+    fun fullListNewNameGetsInConnectedPeerStays() {
+        val found = LinkedHashMap<String, Unit>()
+        repeat(MAX_FOLLOWED) { i -> find(found, "old-$i", emptySet()) }
+        val live = setOf("old-0") // seen longest ago, but connected
+        assertTrue(find(found, "new", live))
         assertEquals(MAX_FOLLOWED, found.size)
-        // A name already followed is still let through (re-found, re-resolved).
-        assertTrue(NearbyLimits.roomFor(found, "flood-0"))
-        assertFalse(NearbyLimits.roomFor(found, "one-more"))
-        // A lost name makes room again.
-        found.remove("flood-0")
-        assertTrue(NearbyLimits.roomFor(found, "one-more"))
+        assertTrue("new" in found)
+        assertTrue("old-0" in found)
+        assertFalse("old-1" in found)
+    }
+
+    @Test
+    fun aNameFoundAgainIsDroppedLast() {
+        val found = LinkedHashMap<String, Unit>()
+        repeat(MAX_FOLLOWED) { i -> find(found, "n-$i", emptySet()) }
+        find(found, "n-0", emptySet()) // re-announced: now the newest
+        find(found, "new", emptySet())
+        assertTrue("n-0" in found)
+        assertFalse("n-1" in found)
+    }
+
+    @Test
+    fun aFloodOfNamesIsCappedAndCannotLockOutNeighbours() {
+        val found = LinkedHashMap<String, Unit>()
+        repeat(MAX_FOLLOWED * 10) { i -> find(found, "flood-$i", emptySet()) }
+        assertEquals(MAX_FOLLOWED, found.size)
+        assertTrue(find(found, "neighbour", emptySet()))
+        // Only when every name has a session is a new one ignored.
+        assertFalse(find(found, "one-more", found.keys.toSet()))
+        assertEquals(MAX_FOLLOWED, found.size)
     }
 
     @Test

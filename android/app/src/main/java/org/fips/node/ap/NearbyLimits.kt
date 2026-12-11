@@ -16,12 +16,38 @@ internal object NearbyLimits {
      *  `lastGood`). Only a real session adds one, so this is generous. */
     const val MAX_REMEMBERED = 64
 
+    /** What to do with a browse hit for a name not yet followed. */
+    sealed interface Admission {
+        /** There is room, or the name is already followed. */
+        object Room : Admission
+
+        /** Drop [name] (through `serviceLost`) to make room. */
+        class Evict(val name: String) : Admission
+
+        /** Every followed name has a live session: ignore the new one. */
+        object Full : Admission
+    }
+
     /**
-     * Whether [name] may be followed: it already is, or fewer than
-     * [MAX_FOLLOWED] are. A full list ignores new names until one is lost.
+     * Whether [name] may be followed, given [followed] oldest-seen first. A
+     * full list drops the name seen longest ago that has no live session,
+     * so names that outlive their device, or a flood of fake ones, cannot
+     * lock a real neighbour out. A connected peer is never dropped. [live]
+     * is only asked when the list is full.
      */
-    fun roomFor(followed: Set<String>, name: String): Boolean =
-        name in followed || followed.size < MAX_FOLLOWED
+    fun admit(followed: Collection<String>, name: String, live: (String) -> Boolean): Admission {
+        if (name in followed || followed.size < MAX_FOLLOWED) return Admission.Room
+        val oldest = followed.firstOrNull { !live(it) } ?: return Admission.Full
+        return Admission.Evict(oldest)
+    }
+
+    /** Record [name] as just seen: it moves to the end of [found], so names
+     *  still announcing are the last to be dropped. [found] must keep
+     *  insertion order (a [LinkedHashMap]). */
+    fun <V> seen(found: LinkedHashMap<String, V>, name: String, value: V) {
+        found.remove(name)
+        found[name] = value
+    }
 
     /**
      * [service] now names [npub]. Returns the npub it named before when no
