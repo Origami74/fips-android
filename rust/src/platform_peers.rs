@@ -108,10 +108,20 @@ fn take_rx() -> Option<Receiver<PlatformPeer>> {
 /// Enqueue a platform-discovered peer. Never blocks; safe from any thread,
 /// including one with no tokio runtime.
 ///
+/// Only a local address is accepted ([`crate::config::is_local_addr`]). An
+/// mDNS advert or Aware service-info is unauthenticated, and `ApRadio` passes
+/// on any IPv4 and global IPv6 it lists, so without this anyone on the same
+/// Wi-Fi could make the phone send handshakes to any host on the internet.
+/// It sits here, not in Kotlin, so no lane can skip it.
+///
 /// Returns whether it was accepted, for logging only — no caller can do
-/// anything useful with a rejection, and both rejection reasons (suppressed as
-/// a duplicate, or queue full) are expected traffic rather than faults.
+/// anything useful with a rejection, and every rejection reason (not local,
+/// suppressed as a duplicate, or queue full) is expected traffic rather than
+/// a fault.
 pub fn push(npub: &str, address: &str, transport: &str) -> bool {
+    if !crate::config::is_local_addr(address) {
+        return false;
+    }
     let key = (npub.to_string(), address.to_string());
     {
         let mut last = queue().last_push.lock().unwrap_or_else(|e| e.into_inner());
@@ -207,6 +217,29 @@ mod tests {
             out.push(p);
         }
         out
+    }
+
+    /// Refusals only: they never reach the queue, so this cannot race the
+    /// queue test below for its contents.
+    #[test]
+    fn only_local_addresses_are_dialled() {
+        for addr in [
+            "[::ffff:203.0.113.7]:4871", // public IPv4, as ApRadio sends it
+            "203.0.113.7:4871",
+            "[2001:db8::7]:4871", // global IPv6
+            "node.example.org:4871",
+        ] {
+            assert!(!push("npub1gate", addr, "udp/lan"), "{addr} is not local");
+        }
+        for addr in [
+            "[::ffff:192.168.1.7]:4871", // private IPv4, as ApRadio sends it
+            "[::ffff:169.254.3.4]:4871",
+            "10.0.0.7:4871",
+            "[fe80::1%3]:4871",
+            "[fe80::1%wlan0]:4871",
+        ] {
+            assert!(crate::config::is_local_addr(addr), "{addr} is local");
+        }
     }
 
     #[tokio::test]
