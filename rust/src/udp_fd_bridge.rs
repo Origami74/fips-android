@@ -335,7 +335,7 @@ mod tests {
                 !before.contains(p)
                     && std::fs::read_to_string(p.join("comm"))
                         .unwrap_or_default()
-                        .starts_with("myco-udp-fd")
+                        .starts_with("fips-udp-fd")
             }) {
                 return path;
             }
