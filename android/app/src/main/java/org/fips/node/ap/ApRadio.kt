@@ -117,7 +117,7 @@ class ApRadio private constructor(private val context: Context) {
      *  has one. A peer that drops is almost always reachable at the same address
      *  it just used, so retrying that before cycling turns a reconnect into one
      *  dial instead of a walk through every candidate at [REPUSH_MS] apart. */
-    private val lastGood = HashMap<String, String>()
+    private val lastGood = LinkedHashMap<String, String>()
     private val wasConnected = HashSet<String>()
 
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
@@ -290,6 +290,12 @@ class ApRadio private constructor(private val context: Context) {
             override fun onServiceFound(info: NsdServiceInfo) {
                 handler.post {
                     if (browseListener !== this) return@post
+                    // Adverts are unauthenticated: a flood of names must not
+                    // grow every map below without bound. See [NearbyLimits].
+                    if (!NearbyLimits.roomFor(found.keys, info.serviceName)) {
+                        Log.w(TAG, "following ${NearbyLimits.MAX_FOLLOWED} names already; ignoring ${info.serviceName}")
+                        return@post
+                    }
                     found[info.serviceName] = info
                     queueResolve(info)
                     pumpResolve()
@@ -442,8 +448,10 @@ class ApRadio private constructor(private val context: Context) {
         override fun run() {
             for (npub in candidates.keys.toList()) {
                 if (connected(npub)) {
-                    pushed[npub]?.let { lastGood[npub] = it }
+                    pushed[npub]?.let { NearbyLimits.remember(lastGood, npub, it) }
                     wasConnected.add(npub)
+                    // Without a remembered address it has nothing to retry.
+                    wasConnected.retainAll(lastGood.keys)
                     continue
                 }
                 // First tick after a drop: go back to the address that worked
@@ -595,7 +603,9 @@ class ApRadio private constructor(private val context: Context) {
             Log.w(TAG, "no dialable address for ${short(npub)} (${info.serviceName})")
             return
         }
-        npubByService[info.serviceName] = npub
+        // The same name under a new npub: the old one's dial state goes, or a
+        // name re-announced with a fresh npub each time leaves one behind each.
+        NearbyLimits.rename(info.serviceName, npub, npubByService)?.let { forgetNpub(it) }
         val changed = candidates.put(npub, addrs) != addrs
         // A new address set for a peer we are still trying starts from the
         // front — that is where the IPv4 the first resolve lacked now sits.
@@ -615,6 +625,7 @@ class ApRadio private constructor(private val context: Context) {
         val addr = addrs[(candidateIdx[npub] ?: 0) % addrs.size]
         if (pushed[npub] == addr) return
         val now = SystemClock.elapsedRealtime()
+        NearbyLimits.pruneOld(lastPushMs, now, REPUSH_MS)
         val wait = REPUSH_MS - (now - (lastPushMs[npub] ?: Long.MIN_VALUE / 2))
         if (wait > 0) {
             if (pendingPush.add(npub)) {
@@ -668,6 +679,12 @@ class ApRadio private constructor(private val context: Context) {
             pumpResolve()
         }
         val npub = npubByService.remove(serviceName) ?: return
+        forgetNpub(npub)
+        publishNodes()
+    }
+
+    /** Drop [npub]'s dial state: no followed name names it any more. */
+    private fun forgetNpub(npub: String) {
         candidates.remove(npub)
         candidateIdx.remove(npub)
         val wasPushed = pushed.remove(npub) != null
@@ -682,7 +699,6 @@ class ApRadio private constructor(private val context: Context) {
         } else if (wasPushed) {
             Log.i(TAG, "fips node ${short(npub)} advert lapsed, session still up — keeping it")
         }
-        publishNodes()
     }
 
     /**
