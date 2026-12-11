@@ -53,15 +53,17 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_awarePeerFound(
     addr: JString,
     lane: JString,
 ) {
-    let (Some(npub), Some(addr), Some(lane)) = (
-        jstring(&mut env, &npub),
-        jstring(&mut env, &addr),
-        jstring(&mut env, &lane),
-    ) else {
-        return;
-    };
-    let transport = format!("udp/{}", crate::lanes::udp_instance_for_lane(&lane));
-    crate::platform_peers::push(&npub, &addr, &transport);
+    crate::guard::guarded("awarePeerFound", (), || {
+        let (Some(npub), Some(addr), Some(lane)) = (
+            jstring(&mut env, &npub),
+            jstring(&mut env, &addr),
+            jstring(&mut env, &lane),
+        ) else {
+            return;
+        };
+        let transport = format!("udp/{}", crate::lanes::udp_instance_for_lane(&lane));
+        crate::platform_peers::push(&npub, &addr, &transport);
+    })
 }
 
 /// Kotlin observed the Wi-Fi Aware data path to `npub` go away.
@@ -91,10 +93,12 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_awarePeerLost(
     npub: JString,
     lane: JString,
 ) {
-    let (Some(npub), Some(lane)) = (jstring(&mut env, &npub), jstring(&mut env, &lane)) else {
-        return;
-    };
-    tracing::debug!(%npub, %lane, "radio lost a peer");
+    crate::guard::guarded("awarePeerLost", (), || {
+        let (Some(npub), Some(lane)) = (jstring(&mut env, &npub), jstring(&mut env, &lane)) else {
+            return;
+        };
+        tracing::debug!(%npub, %lane, "radio lost a peer");
+    })
 }
 
 // ============================================================================
@@ -135,7 +139,9 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_awareSetDiscovering(
     _class: JClass,
     on: jboolean,
 ) {
-    set_aware_discovering(on != 0);
+    crate::guard::guarded("awareSetDiscovering", (), || {
+        set_aware_discovering(on != 0);
+    })
 }
 
 /// Kotlin → Rust: the underlying network's real DNS servers, comma-separated
@@ -148,23 +154,25 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_setUpstreamDns(
     _class: JClass,
     servers: JString,
 ) {
-    let Some(list) = jstring(&mut env, &servers) else {
-        return;
-    };
-    let parsed = list
-        .split(',')
-        .filter_map(|s| {
-            let s = s.trim();
-            if s.is_empty() {
-                return None;
-            }
-            // Accept a bare address (default :53) or an explicit socket address.
-            s.parse::<std::net::SocketAddr>()
-                .ok()
-                .or_else(|| s.parse::<std::net::IpAddr>().ok().map(|ip| (ip, 53).into()))
-        })
-        .collect();
-    crate::jni_abi::set_upstream_dns(parsed);
+    crate::guard::guarded("setUpstreamDns", (), || {
+        let Some(list) = jstring(&mut env, &servers) else {
+            return;
+        };
+        let parsed = list
+            .split(',')
+            .filter_map(|s| {
+                let s = s.trim();
+                if s.is_empty() {
+                    return None;
+                }
+                // Accept a bare address (default :53) or an explicit socket address.
+                s.parse::<std::net::SocketAddr>()
+                    .ok()
+                    .or_else(|| s.parse::<std::net::IpAddr>().ok().map(|ip| (ip, 53).into()))
+            })
+            .collect();
+        crate::jni_abi::set_upstream_dns(parsed);
+    })
 }
 
 /// Rust → Kotlin: the raw socket fd of the UDP transport carrying `lane`, once
@@ -204,13 +212,15 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_nextUdpTransportFd(
     since_version: jlong,
     timeout_ms: jint,
 ) -> jlong {
-    let Some(lane) = jstring(&mut env, &lane) else {
-        return -1i32 as u32 as jlong;
-    };
-    let (version, fd) = crate::udp_fd_bridge::next_fd(
-        crate::lanes::udp_instance_for_lane(&lane),
-        since_version.max(0) as u64,
-        std::time::Duration::from_millis(timeout_ms.max(0) as u64),
-    );
-    ((version << 32) | (fd as u32 as u64)) as jlong
+    crate::guard::guarded("nextUdpTransportFd", -1i32 as u32 as jlong, || {
+        let Some(lane) = jstring(&mut env, &lane) else {
+            return -1i32 as u32 as jlong;
+        };
+        let (version, fd) = crate::udp_fd_bridge::next_fd(
+            crate::lanes::udp_instance_for_lane(&lane),
+            since_version.max(0) as u64,
+            std::time::Duration::from_millis(timeout_ms.max(0) as u64),
+        );
+        ((version << 32) | (fd as u32 as u64)) as jlong
+    })
 }
