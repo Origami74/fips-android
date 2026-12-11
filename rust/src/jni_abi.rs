@@ -204,6 +204,10 @@ pub(crate) fn set_upstream_dns(servers: Vec<std::net::SocketAddr>) {
     with_core(|c| c.set_upstream_dns(servers));
 }
 
+pub(crate) fn set_dns_override(npubs: &[&str]) {
+    with_core(|c| c.set_dns_override(npubs));
+}
+
 /// How many peers the Wi-Fi Aware chipset can carry at once. Kept; the next
 /// node built binds that many sockets (see `crate::lanes::aware_udp_slots`).
 #[no_mangle]

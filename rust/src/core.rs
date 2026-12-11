@@ -32,10 +32,11 @@ use fips_host::control::{ControlClient, StatusCache};
 use fips_host::netstack::{Config as StackConfig, Netstack};
 use fips_host::node::{NodeHost, Started};
 use fips_host::share::{ClientHandle, Hub, ShareConfig};
-use fips_host::tun::{Bridge, NoHooks, Pump};
+use fips_host::tun::{Bridge, Pump};
 use fips_host::LocalIdentity;
 
 use crate::config::{self, SavedPeer};
+use crate::dns_override::DnsOverride;
 
 /// How often the status cache asks the node for its peers.
 const STATUS_EVERY: Duration = Duration::from_secs(2);
@@ -111,6 +112,7 @@ pub struct Core {
     control: ControlClient,
     hub: Hub,
     bridge: Bridge,
+    dns_override: DnsOverride,
     /// The VpnService tunnel's pump, while other apps use the node.
     pump: Arc<Pump>,
     clients: HashMap<u32, Attachment>,
@@ -135,7 +137,8 @@ impl Core {
         let aware_slots = aware_slots(data_dir);
         let me = LocalIdentity::of_node(&node);
 
-        let bridge = Bridge::new(NoHooks);
+        let dns_override = DnsOverride::default();
+        let bridge = Bridge::new(dns_override.clone());
         let mut host = NodeHost::new(Arc::new(crate::node_hooks::NodeHooks {
             bridge: bridge.clone(),
         }));
@@ -150,6 +153,7 @@ impl Core {
             rt.handle(),
         );
         bridge.set_netstack(stack.clone());
+        dns_override.attach(stack.clone(), me.clone(), rt.handle().clone());
 
         let status = StatusCache::new();
         let control =
@@ -184,6 +188,7 @@ impl Core {
             hub,
             pump: Arc::new(Pump::new(bridge.clone())),
             bridge,
+            dns_override,
             clients: HashMap::new(),
             sharing: true,
             started_at: None,
@@ -228,6 +233,13 @@ impl Core {
     /// the `fd00::53` sentinel, so every query comes here first.
     pub fn set_upstream_dns(&self, servers: Vec<std::net::SocketAddr>) {
         self.bridge.set_upstream_dns(servers);
+    }
+
+    /// The DNS override servers, npubs in order ([`crate::dns_override`]): with any set,
+    /// non-`.fips` queries go to them over the mesh and never to the
+    /// network's resolvers. Empty turns them off. Returns the npubs kept.
+    pub fn set_dns_override(&self, npubs: &[&str]) -> Vec<String> {
+        self.dns_override.set(npubs)
     }
 
     pub fn phase(&self) -> Phase {

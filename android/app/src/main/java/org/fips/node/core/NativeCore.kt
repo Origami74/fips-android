@@ -78,6 +78,11 @@ internal object NativeCore {
      *  nothing but mesh names. */
     external fun setUpstreamDns(servers: String)
 
+    /** The DNS override servers, npubs comma-separated, in order; "" for none. With any
+     *  set, non-`.fips` queries go to them over the mesh, and one no server
+     *  answers is dropped rather than sent to [setUpstreamDns]'s resolvers. */
+    external fun setDnsOverride(npubs: String)
+
     /** Raw fd of the UDP transport socket carrying `lane` (`"aware0"`…,
      *  `"udp"` or `"public"`), if the core has announced one newer than `sinceVersion`.
      *  Blocks up to `timeoutMs`.

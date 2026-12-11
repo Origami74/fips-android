@@ -3,16 +3,24 @@ package org.fips.node.ui
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.sp
 import org.fips.node.NodeStatus
+import org.fips.node.vpn.DnsOverride
 import org.fips.node.vpn.VpnSharing
 
 /**
@@ -50,6 +58,8 @@ fun AppsScreen(
         }
     }
 
+    DnsOverridePanel()
+
     Panel {
         SwitchRow(
             "FIPS apps attach directly",
@@ -82,6 +92,43 @@ fun AppsScreen(
                 "share::Client on it.",
         )
     }
+}
+
+/** Resolvers on the mesh, by npub, for the VPN's DNS. See [DnsOverride]. */
+@Composable
+private fun DnsOverridePanel() = Panel("DNS override") {
+    val context = LocalContext.current
+    var saved by remember { mutableStateOf(DnsOverride.get(context)) }
+    var text by remember { mutableStateOf(saved.joinToString("\n")) }
+    Quiet(
+        "Send apps' DNS to resolvers on the mesh: paste their npubs. If none of them " +
+            "answers, the lookup fails. It never goes to the network's DNS instead.",
+    )
+    OutlinedTextField(
+        value = text,
+        onValueChange = { text = it },
+        label = { Text("npub1…, one per line") },
+        textStyle = androidx.compose.ui.text.TextStyle(fontFamily = Look.mono, fontSize = 13.sp, color = Look.text),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = Look.cyan,
+            unfocusedBorderColor = Look.border,
+            focusedLabelColor = Look.cyan,
+            unfocusedLabelColor = Look.textQuiet,
+            cursorColor = Look.cyan,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    if (DnsOverride.parse(text) != saved) {
+        TextButton(onClick = {
+            saved = DnsOverride.parse(text)
+            DnsOverride.set(context, saved)
+            text = saved.joinToString("\n")
+        }) { Text("Save", color = Look.cyan) }
+    }
+    Quiet(
+        if (saved.isEmpty()) "DNS: the network's resolvers."
+        else "DNS: ${saved.size} server${if (saved.size == 1) "" else "s"}, nothing else (fails closed).",
+    )
 }
 
 @Composable

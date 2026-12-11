@@ -28,6 +28,11 @@ so the app doesn't depend on Myco. The look follows the FIPS Node apps
   - Over Binder (`org.fips.NODE`): each app gets a packet pipe and its own
     ports, and runs its own userspace TCP/IP stack on it.
   - Through a VPN, opt-in, for apps that don't know FIPS.
+- **DNS override**, opt-in (Apps > DNS override): the VPN sends every
+  non-`.fips` lookup over the mesh to DNS servers on FIPS nodes, by npub,
+  such as a Pi-hole at home. If none answers, the lookup fails; it never
+  falls back to the network's DNS. The server decides who may ask, in its
+  own firewall.
 
 ## Layout
 

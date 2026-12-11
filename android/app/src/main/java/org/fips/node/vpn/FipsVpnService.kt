@@ -111,6 +111,7 @@ class FipsVpnService : VpnService() {
             stopSelf()
             return
         }
+        DnsOverride.push(this)
         // See the route block below; computed up front so a change in the
         // underlying network's IPv6 also counts as a config change.
         val nets = readNetworks()
