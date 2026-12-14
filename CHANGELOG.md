@@ -22,6 +22,11 @@ The first release.
 - **Other apps can use the node**, with the user's permission, through the
   client library in `android/client`.
 - **A VPN for apps that don't know FIPS**, off by default.
+- **Links follow the phone between networks.** When Wi-Fi comes or goes,
+  Android tells the node at once, and linked peers move to the new network
+  without waiting for the node's next check, which Doze can delay. A peer
+  that was lost is dialled again within 30 s rather than up to five
+  minutes. ([#13](https://github.com/Origami74/fips-android/pull/13))
 - A test that reads the node's privacy settings back, so a fips update can't
   change them unnoticed. ([#6](https://github.com/Origami74/fips-android/pull/6))
 

@@ -18,6 +18,10 @@ object FipsNative {
 
     external fun stop()
 
+    /** The network underneath moved: the node checks the path to each
+     *  peer now, not at its next poll. Never blocks. */
+    external fun networkChanged()
+
     /** Everything the UI shows, as JSON: see [NodeStatus.parse]. */
     external fun status(): String
 

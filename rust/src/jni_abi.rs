@@ -92,6 +92,13 @@ pub extern "system" fn Java_org_fips_node_FipsNative_stop(_env: JNIEnv, _class: 
     with_core(|c| c.stop());
 }
 
+/// The network underneath moved (`NetworkWatch.kt`). See
+/// `Core::network_changed`.
+#[no_mangle]
+pub extern "system" fn Java_org_fips_node_FipsNative_networkChanged(_env: JNIEnv, _class: JClass) {
+    with_core(|c| c.network_changed());
+}
+
 /// Everything the UI shows, as JSON (see `Core::status_json`).
 #[no_mangle]
 pub extern "system" fn Java_org_fips_node_FipsNative_status(

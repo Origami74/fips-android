@@ -15,6 +15,7 @@ import org.fips.node.Node
 import org.fips.node.R
 import org.fips.node.NodeStatus
 import org.fips.node.aware.AwareCapability
+import org.fips.node.core.NetworkWatch
 import org.fips.node.core.PublicNodesLane
 import org.fips.node.lanes.Lanes
 import org.fips.node.vpn.VpnSharing
@@ -61,6 +62,7 @@ class NodeService : Service() {
         AwareCapability.supportedDataPaths(this)?.let { FipsNative.setAwareDataPaths(it) }
         FipsNative.start()
         PublicNodesLane.start(this)
+        NetworkWatch.start(this)
         Lanes.startAll(this)
         VpnSharing.startIfWanted(this, NodeStatus.parse(FipsNative.status()).address)
         startTicker()

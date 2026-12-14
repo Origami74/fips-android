@@ -35,6 +35,9 @@ use crate::lanes::{
 
 const PEERS_FILE: &str = "peers.json";
 
+/// Cap on the redial backoff for a lost peer, in seconds (fips: 300).
+const PHONE_MAX_BACKOFF_SECS: u64 = 30;
+
 /// A peer the user added: its npub and one `host:port`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedPeer {
@@ -205,6 +208,13 @@ pub fn build_node(data_dir: &Path) -> anyhow::Result<fips::Node> {
     nostr.advertise = false;
     nostr.policy = fips::config::NostrRendezvousPolicy::ConfiguredOnly;
 
+    // A backup, not the network-change fix: that is the poke when the
+    // network underneath moves (`Core::network_changed`), which moves
+    // linked peers without a redial. This covers a peer already lost, such
+    // as one whose other end was away: redial it within 30 s rather than up
+    // to five minutes later (default 300).
+    config.node.retry.max_backoff_secs = PHONE_MAX_BACKOFF_SECS;
+
     let own_npub = identity.npub();
     for node in crate::bootstrap::pick(&own_npub) {
         let row = json!({"npub": node.npub, "alias": node.name, "via_nostr": true});
@@ -264,6 +274,22 @@ mod tests {
         assert_eq!(load_peers(dir.path()), peers);
         let node = build_node(dir.path()).unwrap();
         assert!(node.npub().starts_with("npub1"));
+    }
+
+    /// The redial cap, read back from the node `build_node` makes. The
+    /// session idle timeout stays fips's: the far end drops an idle session
+    /// on its own default without telling us, so a longer one here only
+    /// keeps a session the other side has already forgotten.
+    #[test]
+    fn a_lost_peer_is_redialled_within_30_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = build_node(dir.path()).unwrap();
+        let config = node.config();
+        assert_eq!(config.node.retry.max_backoff_secs, 30);
+        assert_eq!(
+            config.node.session.idle_timeout_secs,
+            fips::Config::new().node.session.idle_timeout_secs
+        );
     }
 
     /// The privacy settings, read back from the node `build_node` makes.

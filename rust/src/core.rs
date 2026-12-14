@@ -119,6 +119,9 @@ pub struct Core {
     error: Option<String>,
     /// The Wi-Fi Aware sockets the node last built binds.
     aware_slots: u8,
+    /// Wakes the node's network-change detector. It belongs to one node,
+    /// so it is taken again from every node built (see [`Core::set_node`]).
+    netmon: fips::NetmonTrigger,
 }
 
 impl Core {
@@ -134,6 +137,7 @@ impl Core {
         let node = config::build_node(data_dir)?;
         let aware_slots = aware_slots(data_dir);
         let me = LocalIdentity::of_node(&node);
+        let netmon = node.netmon_trigger();
 
         let bridge = Bridge::new(NoHooks);
         let mut host = NodeHost::new(Arc::new(crate::node_hooks::NodeHooks {
@@ -189,6 +193,7 @@ impl Core {
             started_at: None,
             error: None,
             aware_slots,
+            netmon,
         }));
         Self::spawn_pending_poll(&core);
         Ok(core)
@@ -253,10 +258,7 @@ impl Core {
         // used the last one up.
         if !self.host.has_node() {
             match config::build_node(&self.data_dir) {
-                Ok(node) => {
-                    self.aware_slots = aware_slots(&self.data_dir);
-                    self.host.set_node(node);
-                }
+                Ok(node) => self.set_node(node),
                 Err(e) => {
                     self.error = Some(format!("{e}"));
                     return;
@@ -265,6 +267,21 @@ impl Core {
         }
         let result = self.host.start(self.rt.handle());
         self.after_start(result);
+    }
+
+    /// Hand a freshly built node to the host, keeping what belongs to it.
+    fn set_node(&mut self, node: fips::Node) {
+        self.aware_slots = aware_slots(&self.data_dir);
+        self.netmon = node.netmon_trigger();
+        self.host.set_node(node);
+    }
+
+    /// The network underneath moved: have the node check the path to
+    /// each peer now, rather than at its next poll. Moves linked peers to
+    /// the new network without a redial. Cheap and never blocks; a poke with
+    /// the node off is spent at its next start.
+    pub fn network_changed(&self) {
+        self.netmon.poke();
     }
 
     fn after_start(&mut self, result: Result<Started, fips_host::node::NoNode>) {
@@ -346,10 +363,7 @@ impl Core {
             && self.aware_slots != aware_slots(&self.data_dir)
         {
             match config::build_node(&self.data_dir) {
-                Ok(node) => {
-                    self.aware_slots = aware_slots(&self.data_dir);
-                    self.host.set_node(node);
-                }
+                Ok(node) => self.set_node(node),
                 Err(e) => tracing::warn!(error = %e, "rebuilding the node failed"),
             }
         }
