@@ -22,3 +22,5 @@ The first release.
 - **Other apps can use the node**, with the user's permission, through the
   client library in `android/client`.
 - **A VPN for apps that don't know FIPS**, off by default.
+- **Bluetooth reaches iPhones and Macs.** Their adverts can't carry the
+  listening PSM, so the app reads it over GATT, the way fips on macOS does.
