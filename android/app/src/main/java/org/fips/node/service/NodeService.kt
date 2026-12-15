@@ -104,7 +104,9 @@ class NodeService : Service() {
         super.onDestroy()
     }
 
-    private fun notification(text: String = "Starting…"): Notification {
+    private fun notification(
+        content: NodeNotice.Content = NodeNotice.Content(NodeNotice.ON, "Starting…"),
+    ): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, getString(R.string.channel_node), NotificationManager.IMPORTANCE_LOW),
@@ -115,39 +117,30 @@ class NodeService : Service() {
         )
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_mesh)
-            .setContentTitle("FIPS is on")
-            .setContentText(text)
+            .setContentTitle(content.title)
+            .setContentText(content.text)
+            .setStyle(Notification.BigTextStyle().bigText(content.text))
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .build()
     }
 
-    // ---- the notification follows the node: peers and best ping ----
+    // ---- the notification follows the node: peers and best ping, or the
+    // stopped state and its error ----
 
     private val ticker = android.os.Handler(android.os.Looper.getMainLooper())
-    private var shown: String? = null
+    private var shown: NodeNotice.Content? = null
 
     private val tick = object : Runnable {
         override fun run() {
             val s = runCatching { NodeStatus.parse(FipsNative.status()) }.getOrNull()
-            val text = s?.let { summary(it) }
-            if (text != null && text != shown) {
-                shown = text
-                getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(text))
+            val content = s?.let { NodeNotice.of(it) }
+            if (content != null && content != shown) {
+                shown = content
+                getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(content))
             }
             ticker.postDelayed(this, TICK_MS)
-        }
-    }
-
-    /** "3 peers · ping 71 ms", or what the node is doing. */
-    private fun summary(s: NodeStatus): String = when {
-        s.phase == NodeStatus.Phase.STARTING -> "Starting…"
-        s.phase == NodeStatus.Phase.STOPPING -> "Restarting…"
-        s.linked == 0 -> "Looking for peers"
-        else -> buildString {
-            append(if (s.linked == 1) "1 peer" else "${s.linked} peers")
-            s.bestPeer?.srttMs?.let { append(" · ping ${org.fips.node.ui.Format.ms(it)}") }
         }
     }
 

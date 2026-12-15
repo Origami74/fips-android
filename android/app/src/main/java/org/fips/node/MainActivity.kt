@@ -279,10 +279,14 @@ class MainActivity : ComponentActivity() {
         // idempotent for a lane already running).
         if (Node.status.value.on) Lanes.startAll(this)
         // Switched on before, but the node isn't running (the process was
-        // restarted): bring it back.
+        // restarted): bring it back. Not when the core stopped it with an
+        // error, such as after a caught panic: starting would clear the error
+        // before anyone saw it, so the app shows it and the switch is the
+        // user's.
         if (Node.setupError != null) return
         Node.refresh()
-        if (Node.wantedOn(this) && Node.status.value.phase == NodeStatus.Phase.OFF) Node.set(this, true)
+        val status = Node.status.value
+        if (Node.wantedOn(this) && status.phase == NodeStatus.Phase.OFF && status.error == null) Node.set(this, true)
     }
 
     companion object {
