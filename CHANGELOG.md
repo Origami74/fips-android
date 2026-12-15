@@ -39,3 +39,6 @@ The first release.
 - **A busy or hostile Wi-Fi can't fill the app's memory.** It now follows at
   most 16 names found on the local network, and keeps the peers it is
   connected to. ([#10](https://github.com/Origami74/fips-android/pull/10))
+- **An internal error no longer closes the app.** The node stops instead, and
+  the app and its notification say why; the next start builds a fresh node.
+  ([#11](https://github.com/Origami74/fips-android/pull/11))

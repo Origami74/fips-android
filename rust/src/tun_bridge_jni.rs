@@ -19,16 +19,18 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_tunStartPump(
     _class: JClass,
     fd: jint,
 ) -> jboolean {
-    if fd < 0 {
-        return JNI_FALSE;
-    }
-    // SAFETY: Kotlin detached this descriptor and hands over sole ownership.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let Some(pump) = crate::jni_abi::pump() else {
-        return JNI_FALSE;
-    };
-    pump.start(fd);
-    JNI_TRUE
+    crate::guard::guarded("tunStartPump", JNI_FALSE, || {
+        if fd < 0 {
+            return JNI_FALSE;
+        }
+        // SAFETY: Kotlin detached this descriptor and hands over sole ownership.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let Some(pump) = crate::jni_abi::pump() else {
+            return JNI_FALSE;
+        };
+        pump.start(fd);
+        JNI_TRUE
+    })
 }
 
 /// Kotlin → Rust: move the pump onto the TUN `fd` of a tunnel just
@@ -44,21 +46,23 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_tunSwapPump(
     _class: JClass,
     fd: jint,
 ) -> jboolean {
-    if fd < 0 {
-        return JNI_FALSE;
-    }
-    // SAFETY: Kotlin detached this descriptor and hands over sole ownership.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let Some(pump) = crate::jni_abi::pump() else {
-        return JNI_FALSE;
-    };
-    match pump.swap(fd) {
-        Ok(()) => JNI_TRUE,
-        Err(e) => {
-            tracing::warn!(error = %e, "TUN swap failed; Kotlin restarts the pump");
-            JNI_FALSE
+    crate::guard::guarded("tunSwapPump", JNI_FALSE, || {
+        if fd < 0 {
+            return JNI_FALSE;
         }
-    }
+        // SAFETY: Kotlin detached this descriptor and hands over sole ownership.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let Some(pump) = crate::jni_abi::pump() else {
+            return JNI_FALSE;
+        };
+        match pump.swap(fd) {
+            Ok(()) => JNI_TRUE,
+            Err(e) => {
+                tracing::warn!(error = %e, "TUN swap failed; Kotlin restarts the pump");
+                JNI_FALSE
+            }
+        }
+    })
 }
 
 /// Kotlin → Rust: stop the TUN pump. Returns at once; the pump closes its
@@ -68,7 +72,9 @@ pub extern "system" fn Java_org_fips_node_core_NativeCore_tunStopPump(
     _env: JNIEnv,
     _class: JClass,
 ) {
-    if let Some(pump) = crate::jni_abi::pump() {
-        pump.stop();
-    }
+    crate::guard::guarded("tunStopPump", (), || {
+        if let Some(pump) = crate::jni_abi::pump() {
+            pump.stop();
+        }
+    })
 }

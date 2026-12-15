@@ -122,7 +122,19 @@ pub struct Core {
     /// Wakes the node's network-change detector. It belongs to one node,
     /// so it is taken again from every node built (see [`Core::set_node`]).
     netmon: fips::NetmonTrigger,
+    /// Set after a caught panic: a node built before it isn't trusted, so
+    /// the next start builds a fresh one.
+    rebuild: bool,
+    /// Tests: panic in `start` after the node is built, before it runs.
+    #[cfg(test)]
+    panic_in_start: bool,
+    /// Tests: panic in `stop` before the node is stopped.
+    #[cfg(test)]
+    panic_in_stop: bool,
 }
+
+/// The core's error after a caught panic stopped the node.
+pub const PANIC_ERROR: &str = "Something went wrong, the node was stopped";
 
 impl Core {
     /// Set up the runtime, the bridge, the netstack and the hub, and build
@@ -194,6 +206,11 @@ impl Core {
             error: None,
             aware_slots,
             netmon,
+            rebuild: false,
+            #[cfg(test)]
+            panic_in_start: false,
+            #[cfg(test)]
+            panic_in_stop: false,
         }));
         Self::spawn_pending_poll(&core);
         Ok(core)
@@ -256,14 +273,21 @@ impl Core {
         // Built now even when the start will queue behind a drain: the
         // queued start (`poll_pending`) needs a node to run, and a stop
         // used the last one up.
-        if !self.host.has_node() {
+        if !self.host.has_node() || self.rebuild {
             match config::build_node(&self.data_dir) {
-                Ok(node) => self.set_node(node),
+                Ok(node) => {
+                    self.set_node(node);
+                    self.rebuild = false;
+                }
                 Err(e) => {
                     self.error = Some(format!("{e}"));
                     return;
                 }
             }
+        }
+        #[cfg(test)]
+        if self.panic_in_start {
+            panic!("test: panic halfway through start");
         }
         let result = self.host.start(self.rt.handle());
         self.after_start(result);
@@ -298,9 +322,24 @@ impl Core {
     /// Stop the node. Returns at once; the node drains in the background.
     /// Attached apps stay attached and resume when it is back.
     pub fn stop(&mut self) {
+        #[cfg(test)]
+        if self.panic_in_stop {
+            panic!("test: panic inside stop");
+        }
         self.host.stop();
         self.status.clear();
         self.started_at = None;
+    }
+
+    /// A call that changes the core panicked, leaving it however far the
+    /// call got. Stop the node so it can't run half-started, say so in
+    /// `error`, and have the next start build a fresh node. The error and
+    /// the rebuild are set before the stop, so a panic inside `stop` can't
+    /// lose them.
+    pub fn stop_after_panic(&mut self) {
+        self.rebuild = true;
+        self.error = Some(PANIC_ERROR.into());
+        self.stop();
     }
 
     /// Whether other apps may attach. Off lets every attached app go now.
@@ -575,6 +614,64 @@ mod tests {
         core.set_aware_data_paths(8);
         let status: Value = serde_json::from_str(&core.status_json()).unwrap();
         assert_eq!(status["aware_slots"], 8);
+    }
+
+    /// A panic inside `start`, caught the way the JNI `start` catches it,
+    /// leaves the core's error set and the node stopped, and the next start
+    /// builds a fresh node.
+    #[test]
+    fn a_panic_inside_start_stops_the_node_and_sets_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(dir.path()).unwrap();
+        core.lock().unwrap().panic_in_start = true;
+        let with_core = |f: &dyn Fn(&mut Core)| {
+            let mut guard = core.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut guard)
+        };
+
+        crate::guard::guarded_or_reset(
+            "start",
+            (),
+            || with_core(&|c| c.start()),
+            || with_core(&|c| c.stop_after_panic()),
+        );
+
+        let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(c.phase(), Phase::Off);
+        assert!(!c.host.is_running() && !c.host.is_pending());
+        assert!(c.rebuild, "the next start must build a fresh node");
+        let status: Value = serde_json::from_str(&c.status_json()).unwrap();
+        assert_eq!(status["phase"], "off");
+        assert_eq!(status["error"], PANIC_ERROR);
+    }
+
+    /// A panic inside the stop that follows a caught panic still leaves the
+    /// error and the rebuild set.
+    #[test]
+    fn a_panic_inside_the_reset_stop_keeps_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(dir.path()).unwrap();
+        {
+            let mut c = core.lock().unwrap();
+            c.panic_in_start = true;
+            c.panic_in_stop = true;
+        }
+        let with_core = |f: &dyn Fn(&mut Core)| {
+            let mut guard = core.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut guard)
+        };
+
+        crate::guard::guarded_or_reset(
+            "start",
+            (),
+            || with_core(&|c| c.start()),
+            || with_core(&|c| c.stop_after_panic()),
+        );
+
+        let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(c.rebuild, "the next start must build a fresh node");
+        let status: Value = serde_json::from_str(&c.status_json()).unwrap();
+        assert_eq!(status["error"], PANIC_ERROR);
     }
 
     #[test]

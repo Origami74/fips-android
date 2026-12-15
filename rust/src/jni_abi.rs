@@ -4,6 +4,12 @@
 //! on the node except `request`, which Kotlin calls only from a Binder
 //! thread. Strings in and out are JSON where they carry more than one value.
 //!
+//! Every entry point runs its body through [`guarded`]: a panic unwinding
+//! out of an `extern "system"` fn would abort the app, so it is caught,
+//! logged, and the call returns an error answer (or does nothing). Calls
+//! that change the core use [`core_guarded`], which also stops the node and
+//! sets the core's error (see [`Core::stop_after_panic`]).
+//!
 //! Android only: host `cargo test` drives [`Core`] directly, so this file is
 //! checked by the cargo-ndk build.
 
@@ -17,6 +23,7 @@ use jni::JNIEnv;
 use serde_json::json;
 
 use crate::core::{self, Core};
+use crate::guard::{guarded, guarded_or_reset};
 
 static CORE: OnceLock<Arc<Mutex<Core>>> = OnceLock::new();
 
@@ -28,6 +35,14 @@ fn with_core<T>(f: impl FnOnce(&mut Core) -> T) -> Option<T> {
     let core = core()?;
     let mut guard = core.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
+}
+
+/// [`guarded`] for a call that changes the core: a panic also stops the node
+/// and sets the core's error, so the next start builds a fresh one.
+pub(crate) fn core_guarded<T>(call: &str, fallback: T, f: impl FnOnce() -> T) -> T {
+    guarded_or_reset(call, fallback, f, || {
+        with_core(|c| c.stop_after_panic());
+    })
 }
 
 fn jstr(env: &mut JNIEnv, s: String) -> jstring {
@@ -69,34 +84,47 @@ pub extern "system" fn Java_org_fips_node_FipsNative_init(
     data_dir: JString,
 ) -> jstring {
     init_logging();
-    if CORE.get().is_some() {
-        return std::ptr::null_mut();
-    }
-    let data_dir = get_string(&mut env, &data_dir);
-    match Core::new(Path::new(&data_dir)) {
-        Ok(core) => {
-            let _ = CORE.set(core);
-            std::ptr::null_mut()
+    let failed = guarded("init", Some("setting up the core panicked".into()), || {
+        if CORE.get().is_some() {
+            return None;
         }
-        Err(e) => jstr(&mut env, format!("{e:#}")),
+        let data_dir = get_string(&mut env, &data_dir);
+        match Core::new(Path::new(&data_dir)) {
+            Ok(core) => {
+                let _ = CORE.set(core);
+                None
+            }
+            Err(e) => Some(format!("{e:#}")),
+        }
+    });
+    match failed {
+        None => std::ptr::null_mut(),
+        Some(e) => jstr(&mut env, e),
     }
 }
 
 #[no_mangle]
 pub extern "system" fn Java_org_fips_node_FipsNative_start(_env: JNIEnv, _class: JClass) {
-    with_core(|c| c.start());
+    core_guarded("start", (), || {
+        with_core(|c| c.start());
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_org_fips_node_FipsNative_stop(_env: JNIEnv, _class: JClass) {
-    with_core(|c| c.stop());
+    core_guarded("stop", (), || {
+        with_core(|c| c.stop());
+    })
 }
 
 /// The network underneath moved (`NetworkWatch.kt`). See
 /// `Core::network_changed`.
 #[no_mangle]
 pub extern "system" fn Java_org_fips_node_FipsNative_networkChanged(_env: JNIEnv, _class: JClass) {
-    with_core(|c| c.network_changed());
+    // A poke that changes nothing in the core: no reset needed.
+    guarded("networkChanged", (), || {
+        with_core(|c| c.network_changed());
+    })
 }
 
 /// Everything the UI shows, as JSON (see `Core::status_json`).
@@ -105,8 +133,14 @@ pub extern "system" fn Java_org_fips_node_FipsNative_status(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let status = with_core(|c| c.status_json())
-        .unwrap_or_else(|| json!({"phase": "off", "error": "not set up"}).to_string());
+    let status = guarded(
+        "status",
+        json!({"phase": "off", "error": "internal error"}).to_string(),
+        || {
+            with_core(|c| c.status_json())
+                .unwrap_or_else(|| json!({"phase": "off", "error": "not set up"}).to_string())
+        },
+    );
     jstr(&mut env, status)
 }
 
@@ -116,7 +150,9 @@ pub extern "system" fn Java_org_fips_node_FipsNative_setSharing(
     _class: JClass,
     on: jboolean,
 ) {
-    with_core(|c| c.set_sharing(on != JNI_FALSE));
+    core_guarded("setSharing", (), || {
+        with_core(|c| c.set_sharing(on != JNI_FALSE));
+    })
 }
 
 /// Attach the app with `uid`: `{"fd": n, "grant": {...}}` or `{"error": "..."}`.
@@ -127,14 +163,18 @@ pub extern "system" fn Java_org_fips_node_FipsNative_attach(
     _class: JClass,
     uid: jint,
 ) -> jstring {
-    let answer = match with_core(|c| c.attach(uid as u32)) {
-        Some(Ok((grant, fd))) => {
-            let grant: serde_json::Value = serde_json::from_str(&grant).unwrap_or_default();
-            json!({"fd": fd.into_raw_fd(), "grant": grant})
-        }
-        Some(Err(e)) => json!({"error": e}),
-        None => json!({"error": "not set up"}),
-    };
+    let answer = core_guarded(
+        "attach",
+        json!({"error": "internal error"}),
+        || match with_core(|c| c.attach(uid as u32)) {
+            Some(Ok((grant, fd))) => {
+                let grant: serde_json::Value = serde_json::from_str(&grant).unwrap_or_default();
+                json!({"fd": fd.into_raw_fd(), "grant": grant})
+            }
+            Some(Err(e)) => json!({"error": e}),
+            None => json!({"error": "not set up"}),
+        },
+    );
     jstr(&mut env, answer.to_string())
 }
 
@@ -147,11 +187,17 @@ pub extern "system" fn Java_org_fips_node_FipsNative_request(
     uid: jint,
     request: JString,
 ) -> jstring {
-    let request = get_string(&mut env, &request);
-    let answer = match core() {
-        Some(c) => core::request(c, uid as u32, &request),
-        None => json!({"error": "not_set_up"}).to_string(),
-    };
+    let answer = guarded(
+        "request",
+        json!({"error": "internal_error"}).to_string(),
+        || {
+            let request = get_string(&mut env, &request);
+            match core() {
+                Some(c) => core::request(c, uid as u32, &request),
+                None => json!({"error": "not_set_up"}).to_string(),
+            }
+        },
+    );
     jstr(&mut env, answer)
 }
 
@@ -161,7 +207,9 @@ pub extern "system" fn Java_org_fips_node_FipsNative_detach(
     _class: JClass,
     uid: jint,
 ) {
-    with_core(|c| c.detach(uid as u32));
+    core_guarded("detach", (), || {
+        with_core(|c| c.detach(uid as u32));
+    })
 }
 
 /// Add a peer the user typed. Null on success, or why not.
@@ -172,12 +220,18 @@ pub extern "system" fn Java_org_fips_node_FipsNative_addPeer(
     npub: JString,
     addr: JString,
 ) -> jstring {
-    let npub = get_string(&mut env, &npub);
-    let addr = get_string(&mut env, &addr);
-    match with_core(|c| c.add_peer(&npub, &addr)) {
-        Some(Ok(())) => std::ptr::null_mut(),
-        Some(Err(e)) => jstr(&mut env, e),
-        None => jstr(&mut env, "not set up".into()),
+    let failed = core_guarded("addPeer", Some("internal error".into()), || {
+        let npub = get_string(&mut env, &npub);
+        let addr = get_string(&mut env, &addr);
+        match with_core(|c| c.add_peer(&npub, &addr)) {
+            Some(Ok(())) => None,
+            Some(Err(e)) => Some(e),
+            None => Some("not set up".into()),
+        }
+    });
+    match failed {
+        None => std::ptr::null_mut(),
+        Some(e) => jstr(&mut env, e),
     }
 }
 
@@ -187,18 +241,22 @@ pub extern "system" fn Java_org_fips_node_FipsNative_removePeer(
     _class: JClass,
     npub: JString,
 ) {
-    let npub = get_string(&mut env, &npub);
-    with_core(|c| {
-        if let Err(e) = c.remove_peer(&npub) {
-            tracing::warn!(error = %e, "removing a saved peer failed");
-        }
-    });
+    core_guarded("removePeer", (), || {
+        let npub = get_string(&mut env, &npub);
+        with_core(|c| {
+            if let Err(e) = c.remove_peer(&npub) {
+                tracing::warn!(error = %e, "removing a saved peer failed");
+            }
+        });
+    })
 }
 
 /// The USB switch went off: close the USB links without an unplug.
 #[no_mangle]
 pub extern "system" fn Java_org_fips_node_FipsNative_dropUsbLinks(_env: JNIEnv, _class: JClass) {
-    with_core(|c| c.drop_usb_links());
+    core_guarded("dropUsbLinks", (), || {
+        with_core(|c| c.drop_usb_links());
+    })
 }
 
 /// The VpnService tunnel's pump, once the core is set up.
@@ -219,6 +277,8 @@ pub extern "system" fn Java_org_fips_node_FipsNative_setAwareDataPaths(
     _class: JClass,
     count: jint,
 ) {
-    let count = u8::try_from(count.max(0)).unwrap_or(u8::MAX);
-    with_core(|c| c.set_aware_data_paths(count));
+    core_guarded("setAwareDataPaths", (), || {
+        let count = u8::try_from(count.max(0)).unwrap_or(u8::MAX);
+        with_core(|c| c.set_aware_data_paths(count));
+    })
 }
