@@ -133,36 +133,83 @@ fn forward_upstream(bridge: &Bridge, querier: [u8; 16], src_port: u16, dns_query
 }
 
 /// Ask every server in `servers` at once; the first reply from one of them.
+///
+/// One socket per address family the servers use: an IPv4 socket cannot send
+/// to an IPv6 resolver, and a 464XLAT mobile network (IPv6-only, with IPv4
+/// translated) lists only IPv6 ones.
 fn ask_upstream(servers: &[SocketAddr], query: &[u8]) -> Option<Vec<u8>> {
-    if servers.is_empty() {
+    use std::os::fd::AsRawFd as _;
+
+    // Each socket with the servers it reached.
+    let mut asked: Vec<(std::net::UdpSocket, Vec<SocketAddr>)> = Vec::new();
+    for ipv6 in [false, true] {
+        let family: Vec<SocketAddr> = servers
+            .iter()
+            .filter(|server| server.is_ipv6() == ipv6)
+            .copied()
+            .collect();
+        if family.is_empty() {
+            continue;
+        }
+        let any: SocketAddr = if ipv6 {
+            (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+        } else {
+            (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+        };
+        // A family the phone has no stack for fails here; the other may not.
+        let Ok(sock) = std::net::UdpSocket::bind(any) else {
+            continue;
+        };
+        let sent: Vec<SocketAddr> = family
+            .into_iter()
+            .filter(|server| sock.send_to(query, server).is_ok())
+            .collect();
+        if !sent.is_empty() && sock.set_nonblocking(true).is_ok() {
+            asked.push((sock, sent));
+        }
+    }
+    if asked.is_empty() {
         return None; // nothing to relay to; the querier times out and retries
     }
-    let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    let sent: Vec<SocketAddr> = servers
-        .iter()
-        .filter(|server| sock.send_to(query, server).is_ok())
-        .copied()
-        .collect();
-    if sent.is_empty() {
-        return None;
-    }
+
     let deadline = std::time::Instant::now() + UPSTREAM_TIMEOUT;
     let mut buf = [0u8; 1500];
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() || sock.set_read_timeout(Some(left)).is_err() {
+        if left.is_zero() {
             return None;
         }
-        match sock.recv_from(&mut buf) {
-            // Only a reply from a server we asked, with the query's
-            // transaction id.
-            Ok((n, from))
-                if sent.iter().any(|s| s.ip() == from.ip()) && n >= 2 && buf[..2] == query[..2] =>
-            {
-                return Some(buf[..n].to_vec());
+        let mut pfds: Vec<libc::pollfd> = asked
+            .iter()
+            .map(|(sock, _)| libc::pollfd {
+                fd: sock.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        let timeout_ms = i32::try_from(left.as_millis().max(1)).unwrap_or(i32::MAX);
+        // SAFETY: `pfds` holds `pfds.len()` initialized entries, each an open
+        // socket that `asked` keeps alive past the call.
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
             }
-            Ok(_) => continue,
-            Err(_) => return None,
+            return None;
+        }
+        for ((sock, sent), pfd) in asked.iter().zip(&pfds) {
+            if pfd.revents == 0 {
+                continue;
+            }
+            // Everything queued; ends at WouldBlock, or at an error that
+            // leaves the other family's socket to answer.
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                // Only a reply from a server we asked, with the query's
+                // transaction id.
+                if sent.iter().any(|s| s.ip() == from.ip()) && n >= 2 && buf[..2] == query[..2] {
+                    return Some(buf[..n].to_vec());
+                }
+            }
         }
     }
 }
@@ -318,6 +365,68 @@ mod tests {
 
         assert!(handle_query(&bridge, &make_query("bad.com", SENTINEL)));
         assert_eq!(bridge.next_packet(Duration::from_millis(300)), None);
+    }
+
+    /// A resolver on loopback that answers each query with itself, so the
+    /// reply carries the query's id. Returns its address.
+    fn echo_resolver(bind: &str) -> SocketAddr {
+        let sock = std::net::UdpSocket::bind(bind).expect("bind a test resolver");
+        let addr = sock.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let _ = sock.send_to(&buf[..n], from);
+            }
+        });
+        addr
+    }
+
+    /// A resolver that never answers.
+    fn silent_resolver(bind: &str) -> (std::net::UdpSocket, SocketAddr) {
+        let sock = std::net::UdpSocket::bind(bind).expect("bind a test resolver");
+        let addr = sock.local_addr().unwrap();
+        (sock, addr)
+    }
+
+    fn query_payload(id: u8) -> Vec<u8> {
+        let pkt = make_query("example.com", SENTINEL);
+        let mut dns = pkt[IPV6_HEADER_LEN + UDP_HEADER_LEN..].to_vec();
+        dns[1] = id;
+        dns
+    }
+
+    #[test]
+    fn upstream_answers_from_an_ipv4_resolver() {
+        let server = echo_resolver("127.0.0.1:0");
+        let query = query_payload(1);
+        assert_eq!(ask_upstream(&[server], &query), Some(query));
+    }
+
+    /// 464XLAT mobile networks list only IPv6 resolvers: a socket that can
+    /// only send IPv4 left every relayed query unanswered.
+    #[test]
+    fn upstream_answers_from_an_ipv6_resolver() {
+        let server = echo_resolver("[::1]:0");
+        let query = query_payload(2);
+        assert_eq!(ask_upstream(&[server], &query), Some(query));
+    }
+
+    /// Both families at once, the answer from whichever replies.
+    #[test]
+    fn upstream_asks_both_families_at_once() {
+        let (_quiet, silent_v4) = silent_resolver("127.0.0.1:0");
+        let v6 = echo_resolver("[::1]:0");
+        let query = query_payload(3);
+        let started = std::time::Instant::now();
+        assert_eq!(ask_upstream(&[silent_v4, v6], &query), Some(query.clone()));
+        assert!(
+            started.elapsed() < UPSTREAM_TIMEOUT,
+            "waited out the silent one"
+        );
+
+        let (_quiet, silent_v6) = silent_resolver("[::1]:0");
+        let v4 = echo_resolver("127.0.0.1:0");
+        assert_eq!(ask_upstream(&[silent_v6, v4], &query), Some(query));
     }
 
     #[test]

@@ -42,3 +42,7 @@ The first release.
 - **An internal error no longer closes the app.** The node stops instead, and
   the app and its notification say why; the next start builds a fresh node.
   ([#11](https://github.com/Origami74/fips-android/pull/11))
+- **With the VPN on, websites load on IPv6-only mobile networks.** The app
+  sent other apps' DNS only over IPv4, so where the network lists only IPv6
+  DNS servers (464XLAT carriers), every lookup failed and the phone looked
+  offline.
