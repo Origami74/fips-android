@@ -588,13 +588,16 @@ mod tests {
     fn socket_allocation_failure_falls_back_to_forwarding_and_stop() {
         const CHILD: &str = "MYCO_TUN_READER_EMFILE_CHILD";
         if std::env::var_os(CHILD).is_none() {
+            // libtest names a test by its path below the crate root. Built from
+            // module_path!, so a moved module can't leave the child matching
+            // nothing, running zero tests, and passing.
+            let (_crate, module) = module_path!().split_once("::").unwrap();
+            let name =
+                format!("{module}::socket_allocation_failure_falls_back_to_forwarding_and_stop");
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tun_pump::tests::socket_allocation_failure_falls_back_to_forwarding_and_stop",
-                    "--nocapture",
-                ])
+                .args(["--exact", &name, "--nocapture"])
                 .env(CHILD, "1")
+                .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
             // The child also has a watchdog; bound the parent independently.
@@ -602,6 +605,13 @@ mod tests {
             loop {
                 if let Some(status) = child.try_wait().unwrap() {
                     assert!(status.success(), "EMFILE child failed: {status}");
+                    let mut out = String::new();
+                    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut out)
+                        .unwrap();
+                    assert!(
+                        out.contains("test result: ok. 1 passed"),
+                        "EMFILE child did not run {name}:\n{out}"
+                    );
                     break;
                 }
                 assert!(
