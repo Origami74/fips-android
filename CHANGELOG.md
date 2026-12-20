@@ -42,3 +42,8 @@ The first release.
 - **An internal error no longer closes the app.** The node stops instead, and
   the app and its notification say why; the next start builds a fresh node.
   ([#11](https://github.com/Origami74/fips-android/pull/11))
+- **A cut connection no longer passes for a finished one.** When the other
+  end of a mesh TCP connection reset it, or the node gave up on a silent
+  peer, reading from it ended as if the sender had closed it normally, so a
+  half-done download or sync looked complete. It now ends with a
+  connection-reset error, after the bytes that did arrive.

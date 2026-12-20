@@ -424,6 +424,76 @@ async fn closing_reads_as_end_of_stream_and_frees_the_sockets() {
     .expect("sockets were not freed");
 }
 
+/// A peer that resets mid-stream must not read as a clean end: the bytes that
+/// arrived still read, then the read fails, so a cut transfer can't pass for
+/// a whole one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_reads_as_an_error_not_end_of_stream() {
+    let (a, b) = pair(lossless);
+    let listener = b.bind(me(&b), 4874).unwrap();
+    let (client, accepted) = tokio::join!(a.connect(me(&a), at(B, 4874)), listener.accept());
+    let mut client = client.unwrap();
+    let (mut server, _) = accepted.unwrap();
+
+    client.write_all(b"part").await.unwrap();
+    // B has the bytes (acknowledged, not yet read) before the reset comes.
+    tokio::time::timeout(WAIT, async {
+        while a
+            .shared
+            .lock()
+            .sockets
+            .get::<tcp::Socket>(client.handle)
+            .send_queue()
+            != 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("B never acknowledged the bytes");
+    // A crashes mid-transfer: its socket sends a reset, no FIN.
+    a.shared
+        .lock()
+        .sockets
+        .get_mut::<tcp::Socket>(client.handle)
+        .abort();
+    a.shared.wake.notify_one();
+
+    let mut got = Vec::new();
+    let read = tokio::time::timeout(WAIT, server.read_to_end(&mut got))
+        .await
+        .unwrap();
+    assert_eq!(got, b"part");
+    let err = read.expect_err("a reset must not read as end of stream");
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+}
+
+/// The stack resets a connection itself (a peer gone quiet, keep-alives
+/// unanswered): its reader sees an error too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_the_stack_aborts_reads_as_an_error() {
+    let (a, b) = pair(lossless);
+    let listener = b.bind(me(&b), 4875).unwrap();
+    let (client, accepted) = tokio::join!(a.connect(me(&a), at(B, 4875)), listener.accept());
+    let mut client = client.unwrap();
+    let _server = accepted.unwrap();
+
+    a.shared
+        .lock()
+        .sockets
+        .get_mut::<tcp::Socket>(client.handle)
+        .abort();
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(WAIT, client.read(&mut buf))
+        .await
+        .unwrap();
+    assert_eq!(
+        read.expect_err("an aborted connection must not read as end of stream")
+            .kind(),
+        io::ErrorKind::ConnectionReset
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn many_connections_at_once() {
     let (a, b) = pair(lossless);

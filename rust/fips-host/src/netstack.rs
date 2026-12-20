@@ -1203,7 +1203,7 @@ impl TcpListener {
                             port,
                         }) => SocketAddrV6::new(ip, port, 0, 0),
                         // Reset between the handshake and now; the stream
-                        // reads as closed at once.
+                        // reads as reset at once.
                         _ => SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
                     };
                     Poll::Ready(Ok((
@@ -1259,8 +1259,9 @@ impl Drop for TcpListener {
 /// One TCP connection on the stack.
 ///
 /// Reading and writing may happen from two tasks at once (as a split
-/// WebSocket does): each direction has its own waker. A reset reads as end of
-/// stream — smoltcp does not tell the two apart.
+/// WebSocket does): each direction has its own waker. A FIN reads as end of
+/// stream; a reset, from the peer or from the stack giving up on it, reads as
+/// [`io::ErrorKind::ConnectionReset`] once the bytes that arrived are read.
 pub struct TcpStream {
     shared: Arc<Shared>,
     handle: SocketHandle,
@@ -1320,7 +1321,16 @@ impl AsyncRead for TcpStream {
             };
         }
         if !socket.may_recv() {
-            return Poll::Ready(Ok(()));
+            // Nothing left to read and the receive half is closed. smoltcp
+            // says how: `Finished` if the peer sent a FIN, `InvalidState` if
+            // the connection was reset without one. Only a FIN ends a stream.
+            return Poll::Ready(match socket.recv_slice(&mut []) {
+                Err(tcp::RecvError::Finished) => Ok(()),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "connection reset",
+                )),
+            });
         }
         socket.register_recv_waker(cx.waker());
         Poll::Pending
