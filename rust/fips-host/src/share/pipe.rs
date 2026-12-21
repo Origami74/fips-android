@@ -221,7 +221,9 @@ fn read_loop(fd: RawFd, stop: &AtomicBool, inbound: impl Fn(Vec<u8>)) {
             Ready::Gone => return,
             Ready::Yes => {}
         }
-        loop {
+        // A peer that keeps sending may never let this reach EAGAIN. Check
+        // for a stop per packet, so it cannot hold the thread after a detach.
+        while !stop.load(Ordering::SeqCst) {
             // SAFETY: `buf` is valid for its length.
             let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
             if n > 0 {
