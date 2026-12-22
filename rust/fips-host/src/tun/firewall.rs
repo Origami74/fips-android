@@ -14,9 +14,11 @@
 //!   time exceeded, parameter problem) pass when they quote a packet of a
 //!   tracked flow; path MTU discovery needs those. Other ICMPv6 (neighbour
 //!   discovery, MLD) means nothing on a point-to-point tunnel and is dropped.
-//! - **Anything else** is dropped: IPv6 extension headers and fragments
-//!   included. App traffic on the mesh never carries them, and walking header
-//!   chains would give the filter an attack surface of its own.
+//! - **Anything else** is dropped, IPv6 extension headers included: app
+//!   traffic on the mesh never carries them, and walking header chains would
+//!   give the filter an attack surface of its own. Fragments are made whole
+//!   before they get here (`super::reasm`), so the rules above judge the whole
+//!   packet; a fragment that does get here is dropped.
 //!
 //! Only the TUN path is filtered. The netstack's own flows never reach it:
 //! the bridge offers every packet to the netstack first.
