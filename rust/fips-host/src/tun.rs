@@ -14,6 +14,8 @@
 //!   it takes what an app sends into the TUN: DNS to [`DNS_SENTINEL`] is
 //!   answered here, mesh packets go to the node, anything else to
 //!   [`Hooks::off_mesh`].
+//!   Inbound IPv6 fragments are put back together before any of that, so
+//!   every step sees whole packets.
 //! - [`Firewall`] — what the bridge lets through to the TUN: replies to flows
 //!   the device's apps opened, and new flows only to allowlisted ports.
 //! - [`Pump`] — two native threads that read and write the TUN's fd, so no
@@ -33,6 +35,7 @@ use crate::netstack::Netstack;
 mod dns;
 mod firewall;
 mod pump;
+mod reasm;
 
 pub use dns::DNS_SENTINEL;
 pub use firewall::{Firewall, MAX_FLOWS, TCP_IDLE, UDP_IDLE};
@@ -141,8 +144,13 @@ impl Bridge {
         let bridge = self.clone();
         // Ends by itself when the node it belongs to is dropped.
         std::thread::spawn(move || {
+            // Fragments are made whole first: the netstack, the hub and the
+            // firewall all go by ports, which only the first one carries.
+            let mut reasm = reasm::Reassembler::new();
             for packet in inbound_rx {
-                bridge.inbound(packet);
+                if let Some(packet) = reasm.push(packet) {
+                    bridge.inbound(packet);
+                }
             }
         });
         self.inner.max_mss.store(max_mss, Ordering::Relaxed);
@@ -296,6 +304,7 @@ fn is_mesh_bound(packet: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::reasm::tests::{frag, split};
     use super::*;
 
     /// A minimal 40-byte IPv6 header with an `fd00::/8` destination. `tag`
@@ -395,6 +404,114 @@ mod tests {
         bridge.set_attached(false);
         in_tx.send(udp(PEER, 7000, APP, 40000)).unwrap();
         assert_eq!(bridge.next_packet(Duration::from_millis(200)), None);
+    }
+
+    /// A UDP packet of `len` bytes, more than a 1280-byte link carries whole.
+    fn big_udp(sport: u16, dport: u16, len: usize) -> Vec<u8> {
+        let mut p = udp(PEER, sport, APP, dport);
+        p.resize(len, 0xa5);
+        let payload = ((len - 40) as u16).to_be_bytes();
+        p[4..6].copy_from_slice(&payload);
+        p[44..46].copy_from_slice(&payload);
+        p
+    }
+
+    /// A bridge with a TUN attached and port 8080 allowlisted, the node's
+    /// inbound channel, and its outbound one (kept open).
+    #[allow(clippy::type_complexity)]
+    fn attached() -> (
+        Bridge,
+        std::sync::mpsc::Sender<Vec<u8>>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        let bridge = Bridge::new(NoHooks);
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel(8);
+        let (in_tx, in_rx) = std::sync::mpsc::channel();
+        bridge.install(out_tx, in_rx, 1143);
+        bridge.set_attached(true);
+        bridge.firewall().set_allowed_ports(&[8080]);
+        (bridge, in_tx, out_rx)
+    }
+
+    /// What the TUN gets of the packets sent so far. Everything sent on `in_tx` before is
+    /// judged first: a small allowed packet follows it as a marker.
+    fn admitted(bridge: &Bridge, in_tx: &std::sync::mpsc::Sender<Vec<u8>>) -> Vec<Vec<u8>> {
+        let marker = udp(PEER, 9, APP, 8080);
+        in_tx.send(marker.clone()).unwrap();
+        let mut got = Vec::new();
+        loop {
+            let packet = bridge
+                .next_packet(Duration::from_secs(5))
+                .expect("the marker arrives");
+            if packet == marker {
+                return got;
+            }
+            got.push(packet);
+        }
+    }
+
+    #[test]
+    fn a_fragmented_packet_the_firewall_allows_arrives_whole() {
+        let (bridge, in_tx, _out_rx) = attached();
+        // To an allowlisted port, in order and last fragment first.
+        for (ident, len) in [(1, 1204), (2, 1280)] {
+            let packet = big_udp(7000, 8080, len);
+            let mut fragments = split(&packet, 1203, ident);
+            assert_eq!(fragments.len(), 2);
+            if ident == 2 {
+                fragments.reverse();
+            }
+            for f in fragments {
+                in_tx.send(f).unwrap();
+            }
+            assert_eq!(admitted(&bridge, &in_tx), vec![packet], "{len}");
+        }
+        // The answer to a flow an app opened.
+        assert!(bridge.send_packet(udp(APP, 40000, PEER, 7000)));
+        let reply = big_udp(7000, 40000, 1280);
+        for f in split(&reply, 1203, 3) {
+            in_tx.send(f).unwrap();
+        }
+        assert_eq!(admitted(&bridge, &in_tx), vec![reply]);
+    }
+
+    #[test]
+    fn a_fragmented_packet_to_a_blocked_port_is_refused() {
+        let (bridge, in_tx, _out_rx) = attached();
+        let packet = big_udp(7000, 8081, 1280);
+        let mut fragments = split(&packet, 1203, 1);
+        for f in fragments.clone() {
+            in_tx.send(f).unwrap();
+        }
+        fragments.reverse();
+        for f in fragments {
+            in_tx.send(f).unwrap();
+        }
+        // Whole in one fragment (RFC 6946).
+        in_tx.send(frag(&packet, 0, 1240, false, 2)).unwrap();
+        assert_eq!(admitted(&bridge, &in_tx), Vec::<Vec<u8>>::new());
+    }
+
+    /// Fragments cannot rewrite the ports the firewall reads, and pieces of
+    /// a packet never reach the TUN, whatever port they name.
+    #[test]
+    fn overlapping_and_incomplete_fragments_never_reach_the_tun() {
+        let (bridge, in_tx, _out_rx) = attached();
+        let (good, evil) = (big_udp(7000, 8080, 1280), big_udp(7000, 8081, 1280));
+        // The allowed port first, then the blocked one over the same bytes.
+        in_tx.send(frag(&good, 0, 1152, true, 1)).unwrap();
+        in_tx.send(frag(&evil, 0, 1152, true, 1)).unwrap();
+        in_tx.send(frag(&good, 1152, 88, false, 1)).unwrap();
+        // A flood of first fragments to an allowed port, never completed.
+        for ident in 100..1100 {
+            in_tx.send(frag(&good, 0, 1152, true, ident)).unwrap();
+        }
+        assert_eq!(admitted(&bridge, &in_tx), Vec::<Vec<u8>>::new());
+        // Whole and fragmented traffic still flows after it.
+        for f in split(&good, 1203, 2000) {
+            in_tx.send(f).unwrap();
+        }
+        assert_eq!(admitted(&bridge, &in_tx), vec![good]);
     }
 
     #[test]

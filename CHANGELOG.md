@@ -42,3 +42,8 @@ The first release.
 - **An internal error no longer closes the app.** The node stops instead, and
   the app and its notification say why; the next start builds a fresh node.
   ([#11](https://github.com/Origami74/fips-android/pull/11))
+- **Large packets reach apps on the VPN over a narrow path.** When a link on the
+  way couldn't carry a packet of 1204 to 1280 bytes whole, it came in pieces
+  and the VPN's firewall dropped them all. The node now puts the pieces back
+  together first, and the firewall judges the whole packet.
+  ([#21](https://github.com/Origami74/fips-android/issues/21))
