@@ -7,7 +7,8 @@
 //!
 //! - **TCP and UDP** pass when they belong to a flow an app on the device
 //!   opened (tracked on the way out, by the full 4-tuple), or when their
-//!   destination port is allowlisted. The allowlist is empty by default:
+//!   destination port is allowlisted, or when they come from an allowed peer
+//!   ([`Firewall::set_allowed_peers`]). Both lists are empty by default:
 //!   nothing on the device is a mesh server unless the embedder says so.
 //! - **ICMPv6** echo requests pass (the kernel answers pings), echo replies
 //!   pass for a ping an app sent, and errors (unreachable, packet too big,
@@ -27,6 +28,7 @@
 //! identity, later) keeps their flows apart.
 
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv6Addr;
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -48,7 +50,7 @@ pub const MAX_FLOWS: usize = 4096;
 /// Most distinct ports a denial is logged for, so a scan cannot flood the log.
 const MAX_LOGGED_PORTS: usize = 64;
 
-/// A flow an app opened, from this device's side.
+/// A flow, from this device's side.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct FlowKey {
     proto: u8,
@@ -67,6 +69,21 @@ impl FlowKey {
         } else {
             UDP_IDLE
         }
+    }
+}
+
+/// What is known of a tracked flow.
+struct Flow {
+    seen: Instant,
+    /// Opened by an allowed peer rather than by an app here. It passes only
+    /// while that peer is allowed: the device's own answers go out on it, and
+    /// must not keep it open for a peer that no longer is.
+    served: bool,
+}
+
+impl Flow {
+    fn is_live(&self, key: &FlowKey, now: Instant) -> bool {
+        now.saturating_duration_since(self.seen) < key.idle_limit()
     }
 }
 
@@ -163,7 +180,8 @@ fn quoted_flow(packet: &[u8], error_dst: [u8; 16]) -> Option<FlowKey> {
 /// swap of the TUN fd, so apps' flows survive one.
 pub struct Firewall {
     allowed: RwLock<Vec<u16>>,
-    flows: Mutex<HashMap<FlowKey, Instant>>,
+    peers: RwLock<HashSet<[u8; 16]>>,
+    flows: Mutex<HashMap<FlowKey, Flow>>,
     logged: Mutex<HashSet<u16>>,
 }
 
@@ -178,6 +196,7 @@ impl Firewall {
     pub fn new() -> Self {
         Self {
             allowed: RwLock::new(Vec::new()),
+            peers: RwLock::new(HashSet::new()),
             flows: Mutex::new(HashMap::new()),
             logged: Mutex::new(HashSet::new()),
         }
@@ -200,6 +219,24 @@ impl Firewall {
             .clone()
     }
 
+    /// The peers, by mesh address, that may open TCP and UDP flows to any
+    /// port on the device. Replaces the earlier list: a peer no longer on it
+    /// loses the flows it opened at once, and keeps those opened from here.
+    ///
+    /// The address is enough to know the peer by: fips fills in a packet's
+    /// source from the key its session is authenticated with.
+    pub fn set_allowed_peers(&self, peers: impl IntoIterator<Item = Ipv6Addr>) {
+        *self.peers.write().unwrap_or_else(|e| e.into_inner()) =
+            peers.into_iter().map(|a| a.octets()).collect();
+    }
+
+    fn peer_allowed(&self, addr: &[u8; 16]) -> bool {
+        self.peers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(addr)
+    }
+
     /// Track the flow of a packet an app sends into the mesh.
     pub(crate) fn note_outbound(&self, packet: &[u8]) {
         self.note_outbound_at(packet, Instant::now());
@@ -220,7 +257,7 @@ impl Firewall {
                 tracing::info!(
                     proto,
                     port = dport,
-                    src = %std::net::Ipv6Addr::from(src),
+                    src = %Ipv6Addr::from(src),
                     "TUN firewall: denied a new inbound flow (allowlist the port if an app serves it)"
                 );
             }
@@ -251,16 +288,28 @@ impl Firewall {
             _ => return,
         };
         let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flow) = flows.get_mut(&key).filter(|f| f.is_live(&key, now)) {
+            // Still whoever's it was: an answer to an allowed peer does not
+            // make the flow the device's own.
+            flow.seen = now;
+            return;
+        }
         if flows.len() >= MAX_FLOWS && !flows.contains_key(&key) {
-            flows.retain(|k, seen| now.saturating_duration_since(*seen) < k.idle_limit());
+            flows.retain(|k, flow| flow.is_live(k, now));
             if flows.len() >= MAX_FLOWS {
                 // Still full of live flows: the stalest goes.
-                if let Some(oldest) = flows.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
+                if let Some(oldest) = flows.iter().min_by_key(|(_, f)| f.seen).map(|(k, _)| *k) {
                     flows.remove(&oldest);
                 }
             }
         }
-        flows.insert(key, now);
+        flows.insert(
+            key,
+            Flow {
+                seen: now,
+                served: false,
+            },
+        );
     }
 
     fn allow_inbound_at(&self, packet: &[u8], now: Instant) -> bool {
@@ -277,18 +326,15 @@ impl Firewall {
                     return true;
                 }
                 drop(allowed);
+                let key = FlowKey {
+                    proto,
+                    local_addr: dst,
+                    local_port: dport,
+                    remote_addr: src,
+                    remote_port: sport,
+                };
                 // Inbound traffic keeps an established flow alive.
-                self.live(
-                    &FlowKey {
-                        proto,
-                        local_addr: dst,
-                        local_port: dport,
-                        remote_addr: src,
-                        remote_port: sport,
-                    },
-                    now,
-                    true,
-                )
+                self.live(&key, now, true) || (self.peer_allowed(&src) && self.serve(key, now))
             }
             Parsed::Icmp { src, dst, kind } => match kind {
                 ICMP_ECHO_REQUEST => true,
@@ -302,13 +348,37 @@ impl Firewall {
         }
     }
 
-    /// Whether `key` is a flow that has not idled out; drops it if it has.
+    /// Track a flow an allowed peer opens. False when the table is full of
+    /// live flows: a peer never pushes one out.
+    fn serve(&self, key: FlowKey, now: Instant) -> bool {
+        let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        if flows.len() >= MAX_FLOWS {
+            flows.retain(|k, flow| flow.is_live(k, now));
+            if flows.len() >= MAX_FLOWS {
+                return false;
+            }
+        }
+        flows.insert(
+            key,
+            Flow {
+                seen: now,
+                served: true,
+            },
+        );
+        true
+    }
+
+    /// Whether `key` is a flow that has not idled out, and whose peer is
+    /// still allowed if the peer opened it. Drops one that has idled out.
     fn live(&self, key: &FlowKey, now: Instant, refresh: bool) -> bool {
         let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
         match flows.get_mut(key) {
-            Some(seen) if now.saturating_duration_since(*seen) < key.idle_limit() => {
+            Some(flow) if flow.is_live(key, now) => {
+                if flow.served && !self.peer_allowed(&key.remote_addr) {
+                    return false;
+                }
                 if refresh {
-                    *seen = now;
+                    flow.seen = now;
                 }
                 true
             }
@@ -409,6 +479,65 @@ mod tests {
         assert!(!f.allow_inbound(&tcp(a(PEER), 80, a(ME), 40001)));
         // Another protocol.
         assert!(!f.allow_inbound(&udp(a(PEER), 80, a(ME), 40000)));
+    }
+
+    #[test]
+    fn an_allowed_peer_opens_flows_to_any_port_and_nobody_else_does() {
+        let f = Firewall::new();
+        f.set_allowed_peers([a(PEER).into()]);
+        assert!(f.allow_inbound(&tcp(a(PEER), 40000, a(ME), 8080)));
+        assert!(f.allow_inbound(&udp(a(PEER), 40000, a(ME), 5000)));
+        assert!(!f.allow_inbound(&tcp(a(OTHER), 40000, a(ME), 8080)));
+        // Only TCP and UDP: the rest stays shut.
+        assert!(!f.allow_inbound(&pkt(44, a(PEER), 40000, a(ME), 8080)));
+        assert!(!f.allow_inbound(&icmp(a(PEER), a(ME), 135, 0)));
+    }
+
+    /// The device's answers go out on the flow the peer opened. They must not
+    /// hold it open once the peer is removed.
+    #[test]
+    fn a_removed_peer_loses_its_flows_at_once_even_while_the_device_answers() {
+        let f = Firewall::new();
+        f.set_allowed_peers([a(PEER).into()]);
+        let from_peer = tcp(a(PEER), 40000, a(ME), 8080);
+        let answer = tcp(a(ME), 8080, a(PEER), 40000);
+        assert!(f.allow_inbound(&from_peer));
+        f.note_outbound(&answer);
+        assert!(f.allow_inbound(&from_peer));
+
+        f.set_allowed_peers([]);
+        assert!(!f.allow_inbound(&from_peer));
+        f.note_outbound(&answer);
+        assert!(!f.allow_inbound(&from_peer));
+        assert!(!f.allow_inbound(&icmp_error(a(OTHER), a(ME), 2, &answer)));
+    }
+
+    #[test]
+    fn a_removed_peer_still_answers_flows_opened_from_here() {
+        let f = Firewall::new();
+        f.set_allowed_peers([a(PEER).into()]);
+        f.note_outbound(&tcp(a(ME), 40000, a(PEER), 80));
+        assert!(f.allow_inbound(&tcp(a(PEER), 80, a(ME), 40000)));
+        f.set_allowed_peers([]);
+        assert!(f.allow_inbound(&tcp(a(PEER), 80, a(ME), 40000)));
+    }
+
+    #[test]
+    fn an_allowed_peer_cannot_push_out_flows_an_app_opened() {
+        let f = Firewall::new();
+        f.set_allowed_peers([a(PEER).into()]);
+        let t0 = Instant::now();
+        f.note_outbound_at(&tcp(a(ME), 9, a(OTHER), 443), t0);
+        for i in 0..MAX_FLOWS as u16 + 10 {
+            let passed = f.allow_inbound_at(&tcp(a(PEER), 1024 + i, a(ME), 80), t0);
+            assert_eq!(passed, (i as usize) < MAX_FLOWS - 1, "flow {i}");
+        }
+        assert_eq!(f.len(), MAX_FLOWS);
+        assert!(f.allow_inbound_at(&tcp(a(OTHER), 443, a(ME), 9), t0));
+        // Once they idle out there is room again.
+        let later = t0 + TCP_IDLE;
+        assert!(f.allow_inbound_at(&tcp(a(PEER), 1023, a(ME), 80), later));
+        assert_eq!(f.len(), 1);
     }
 
     /// One local address's flow admits nothing to another, even on the same

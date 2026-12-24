@@ -223,7 +223,7 @@ impl Bridge {
         *self.inner.upstream.lock().unwrap() = servers;
     }
 
-    /// The firewall in front of the TUN, to allowlist ports on.
+    /// The firewall in front of the TUN, to allow ports or peers on.
     pub fn firewall(&self) -> &Firewall {
         &self.inner.firewall
     }

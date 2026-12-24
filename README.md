@@ -29,6 +29,9 @@ so the app doesn't depend on Myco. The look follows the FIPS Node apps
   router that publishes `udp:nat` links directly only if it lists this phone
   too, which is FIPS's own rule. An address (`host:port`) can still be given, and is dialled at
   every start. The phone itself never publishes where it is.
+- **Lets the devices you add connect to it.** While the VPN is on, they can
+  open connections to apps on the phone. Everyone else on the mesh, the public
+  nodes included, can only answer. Removing a device cuts it off at once.
 - **Shares the node with other apps**, two ways:
   - Over Binder (`org.fips.NODE`): each app gets a packet pipe and its own
     ports, and runs its own userspace TCP/IP stack on it.

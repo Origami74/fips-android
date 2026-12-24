@@ -64,6 +64,7 @@ fun PeersScreen(
                 Column(Modifier.weight(1f)) {
                     Text(NodeStatus.short(p.npub), color = Look.text, fontFamily = Look.mono, fontSize = 13.sp)
                     Text(p.addr ?: "Found by its npub", color = Look.textQuiet, fontSize = 12.sp)
+                    if (!p.device) Text("Can't connect to this phone", color = Look.textQuiet, fontSize = 12.sp)
                 }
                 IconButton(onClick = { onRemove(p.npub) }) {
                     Icon(Glyphs.Close, contentDescription = "Remove", tint = Look.textQuiet, modifier = Modifier.size(18.dp))

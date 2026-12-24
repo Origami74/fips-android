@@ -17,7 +17,7 @@ class NodeStatusTest {
              "peers":[{"npub":"npub1peer","connected":true,"transport":"udp","address":"[fe80::1%3]:4871","srtt_ms":12.5},
                       {"npub":"npub1slow","connected":true,"transport":"udp","address":"","srtt_ms":40.0},
                       {"npub":"npub1new","connected":false,"transport":"udp","address":"","srtt_ms":null}],
-             "peers_error":null,"saved_peers":[{"npub":"npub1saved","addr":"203.0.113.7:2121"},{"npub":"npub1alone","addr":null}],
+             "peers_error":null,"saved_peers":[{"npub":"npub1saved","addr":"203.0.113.7:2121"},{"npub":"npub1alone","addr":null,"device":true}],
              "sharing":true,"apps":[{"uid":10123,"since_s":4,"grant":null}],"error":null}
             """,
         )
@@ -28,6 +28,7 @@ class NodeStatusTest {
         assertEquals("npub1peer", s.bestPeer?.npub)
         assertEquals("203.0.113.7:2121", s.savedPeers[0].addr)
         assertNull(s.savedPeers[1].addr)
+        assertEquals(listOf(false, true), s.savedPeers.map { it.device })
         assertEquals(10123, s.apps.single().uid)
         assertNull(s.error)
         assertNull(s.peersError)

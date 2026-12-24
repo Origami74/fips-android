@@ -71,6 +71,15 @@ fn radios() -> Value {
     Value::Null
 }
 
+/// Let the user's devices among `peers`, and only those, open connections to
+/// the apps on this phone.
+fn let_in(bridge: &Bridge, peers: &[SavedPeer]) {
+    let devices = peers.iter().filter(|p| p.device);
+    bridge
+        .firewall()
+        .set_allowed_peers(devices.filter_map(|p| Some(LocalIdentity::from_npub(&p.npub)?.addr())));
+}
+
 fn aware_slots(data_dir: &Path) -> u8 {
     crate::lanes::aware_udp_slots(crate::lanes::load_aware_slots(data_dir))
 }
@@ -153,6 +162,7 @@ impl Core {
         let netmon = node.netmon_trigger();
 
         let bridge = Bridge::new(NoHooks);
+        let_in(&bridge, &config::load_peers(data_dir));
         let mut host = NodeHost::new(Arc::new(crate::node_hooks::NodeHooks {
             bridge: bridge.clone(),
         }));
@@ -412,7 +422,8 @@ impl Core {
     /// Add a peer the user typed and save it. With an address it is dialled
     /// now if the node is up. Without one the node looks it up from its next
     /// start on: a running fips has no call that adds one (`connect` needs
-    /// an address), so the app restarts it.
+    /// an address), so the app restarts it. Its connections to this phone
+    /// pass the VPN's firewall at once.
     pub fn add_peer(&mut self, npub: &str, addr: &str) -> Result<(), String> {
         let peer = config::check_peer(npub, addr)?;
         if peer.npub == self.me.npub() {
@@ -428,7 +439,8 @@ impl Core {
         Ok(())
     }
 
-    /// Forget a saved peer. Takes effect for dials at the next start.
+    /// Forget a saved peer. Its connections to this phone are cut off now;
+    /// for dials it takes effect at the next start.
     pub fn remove_peer(&mut self, npub: &str) -> Result<(), String> {
         let mut peers = config::load_peers(&self.data_dir);
         peers.retain(|p| p.npub != npub);
@@ -437,6 +449,7 @@ impl Core {
 
     fn save_peers(&mut self, peers: &[SavedPeer]) -> Result<(), String> {
         config::save_peers(&self.data_dir, peers).map_err(|e| e.to_string())?;
+        let_in(&self.bridge, peers);
         // A node waiting for its start was built with the old list.
         self.rebuild |= self.host.has_node();
         Ok(())
@@ -553,7 +566,7 @@ impl Core {
             .collect();
         let saved: Vec<Value> = config::load_peers(&self.data_dir)
             .iter()
-            .map(|p| json!({"npub": p.npub, "addr": p.addr}))
+            .map(|p| json!({"npub": p.npub, "addr": p.addr, "device": p.device}))
             .collect();
         let apps: Vec<Value> = self
             .clients
@@ -643,7 +656,10 @@ mod tests {
         let npub = fips::Identity::generate().npub();
         core.add_peer(&npub, "").unwrap();
         let status: Value = serde_json::from_str(&core.status_json()).unwrap();
-        assert_eq!(status["saved_peers"], json!([{"npub": npub, "addr": null}]));
+        assert_eq!(
+            status["saved_peers"],
+            json!([{"npub": npub, "addr": null, "device": true}])
+        );
         assert!(
             core.rebuild,
             "the next start must build a node with the peer"

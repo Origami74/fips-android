@@ -46,6 +46,9 @@ pub struct SavedPeer {
     /// that publishes none is linked when a radio or the LAN finds it, and
     /// reached through the mesh until then.
     pub addr: Option<String>,
+    /// It may open connections to this phone. False for a public node, and
+    /// for a peer saved before adding one meant that.
+    pub device: bool,
 }
 
 impl SavedPeer {
@@ -96,13 +99,18 @@ pub fn check_peer(npub: &str, addr: &str) -> Result<SavedPeer, String> {
     if fips_host::LocalIdentity::from_npub(&npub).is_none() {
         return Err("not an npub".into());
     }
+    let public = is_public_node(&npub);
     if addr.is_empty() {
         // The phone picks which public nodes it links to; it is not one of
         // the user's devices.
-        if crate::bootstrap::RECOMMENDED.iter().any(|r| r.npub == npub) {
+        if public {
             return Err("this is a public node, not a device of yours".into());
         }
-        return Ok(SavedPeer { npub, addr: None });
+        return Ok(SavedPeer {
+            npub,
+            addr: None,
+            device: true,
+        });
     }
     let port_ok = addr
         .rsplit_once(':')
@@ -115,7 +123,12 @@ pub fn check_peer(npub: &str, addr: &str) -> Result<SavedPeer, String> {
     Ok(SavedPeer {
         npub,
         addr: Some(addr),
+        device: !public,
     })
+}
+
+fn is_public_node(npub: &str) -> bool {
+    crate::bootstrap::RECOMMENDED.iter().any(|r| r.npub == npub)
 }
 
 /// The peers the user added, in the order added.
@@ -129,9 +142,12 @@ pub fn load_peers(data_dir: &Path) -> Vec<SavedPeer> {
     };
     rows.iter()
         .filter_map(|row| {
+            let npub = row.get("npub")?.as_str()?.to_string();
+            let device = row.get("device") == Some(&Value::Bool(true)) && !is_public_node(&npub);
             Some(SavedPeer {
-                npub: row.get("npub")?.as_str()?.to_string(),
+                npub,
                 addr: row.get("addr").and_then(Value::as_str).map(str::to_string),
+                device,
             })
         })
         .collect()
@@ -141,7 +157,7 @@ pub fn load_peers(data_dir: &Path) -> Vec<SavedPeer> {
 pub fn save_peers(data_dir: &Path, peers: &[SavedPeer]) -> std::io::Result<()> {
     let rows: Vec<Value> = peers
         .iter()
-        .map(|p| json!({"npub": p.npub, "addr": p.addr}))
+        .map(|p| json!({"npub": p.npub, "addr": p.addr, "device": p.device}))
         .collect();
     let path = data_dir.join(PEERS_FILE);
     let tmp = path.with_extension("tmp");
@@ -294,7 +310,8 @@ mod tests {
             peer,
             SavedPeer {
                 npub: npub.clone(),
-                addr: None
+                addr: None,
+                device: true
             }
         );
         save_peers(dir.path(), std::slice::from_ref(&peer)).unwrap();
@@ -312,19 +329,37 @@ mod tests {
     fn a_public_node_is_not_added_as_a_device() {
         for r in crate::bootstrap::RECOMMENDED {
             assert!(check_peer(r.npub, "").is_err(), "{}", r.name);
+            let dialled = check_peer(r.npub, "203.0.113.7:2121").unwrap();
+            assert!(!dialled.device, "{} must not be let in", r.name);
         }
     }
 
-    /// A peers.json from before the address was optional.
+    /// The list of public nodes grows: one saved as a device before it was on
+    /// it is not let in any more.
     #[test]
-    fn a_peer_saved_with_an_address_keeps_it() {
+    fn a_public_node_saved_as_a_device_is_not_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let npub = crate::bootstrap::RECOMMENDED[0].npub;
+        let rows = json!([{"npub": npub, "addr": null, "device": true}]);
+        std::fs::write(dir.path().join(PEERS_FILE), rows.to_string()).unwrap();
+        assert!(!load_peers(dir.path())[0].device);
+    }
+
+    /// A peers.json from before the address was optional. Peers were dialled
+    /// then, never let in.
+    #[test]
+    fn a_peer_saved_with_an_address_keeps_it_and_is_not_let_in() {
         let dir = tempfile::tempdir().unwrap();
         let npub = fips::Identity::generate().npub();
         let old = json!([{"npub": npub, "addr": "203.0.113.7:2121"}]);
         std::fs::write(dir.path().join(PEERS_FILE), old.to_string()).unwrap();
         assert_eq!(
             load_peers(dir.path()),
-            [check_peer(&npub, "203.0.113.7:2121").unwrap()]
+            [SavedPeer {
+                npub,
+                addr: Some("203.0.113.7:2121".into()),
+                device: false
+            }]
         );
     }
 

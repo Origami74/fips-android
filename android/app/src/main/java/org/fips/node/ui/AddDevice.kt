@@ -85,6 +85,7 @@ fun AddDevicePanel(onAdd: (npub: String, addr: String) -> String?) = Panel("Add 
         colors = ButtonDefaults.buttonColors(containerColor = Look.cyan, contentColor = Look.page),
         modifier = Modifier.fillMaxWidth(),
     ) { Text("Add") }
+    Quiet("It can then open connections to apps on this phone while the VPN is on. Remove it to stop that.")
     Quiet("Nobody has to accept. For a direct link to a device behind a home router, add this phone there too.")
     Quiet("A device added without an address restarts the node, which drops its links for a few seconds.")
 }

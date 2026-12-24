@@ -65,8 +65,10 @@ data class NodeStatus(
         }
     }
 
-    /** A device the user added. [addr] is null when they gave only its npub. */
-    data class SavedPeer(val npub: String, val addr: String?)
+    /** A device the user added. [addr] is null when they gave only its npub.
+     *  [device] is false for one that may not open connections to this phone:
+     *  a public node, or one saved before adding meant that. */
+    data class SavedPeer(val npub: String, val addr: String?, val device: Boolean)
 
     data class App(val uid: Int, val sinceS: Long)
 
@@ -125,7 +127,7 @@ data class NodeStatus(
                 savedPeers = o.optJSONArray("saved_peers")?.let { a ->
                     List(a.length()) { i ->
                         val p = a.getJSONObject(i)
-                        SavedPeer(p.optString("npub"), p.optStringOrNull("addr"))
+                        SavedPeer(p.optString("npub"), p.optStringOrNull("addr"), p.optBoolean("device"))
                     }
                 } ?: emptyList(),
                 bootstrap = o.optJSONArray("bootstrap")?.let { a ->
