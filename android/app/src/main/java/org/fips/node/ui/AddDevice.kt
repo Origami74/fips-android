@@ -25,18 +25,24 @@ import androidx.compose.ui.unit.sp
 import com.journeyapps.barcodescanner.CaptureActivity
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import org.fips.node.Nickname
 import org.fips.node.PeerText
 
 /**
- * Add a device by its npub: typed, pasted or scanned. The address is
- * optional. [onAdd] returns null, or why the device was not added.
+ * Add a device by its npub: typed, pasted or scanned. The nickname and the
+ * address are optional. [freeName] is the name a device can have for one, see
+ * [NicknameField]. [onAdd] returns null, or why the device was not added.
  */
 @Composable
-fun AddDevicePanel(onAdd: (npub: String, addr: String) -> String?) = Panel("Add a device") {
+fun AddDevicePanel(
+    freeName: (npub: String, name: String) -> String?,
+    onAdd: (npub: String, addr: String, name: String) -> String?,
+) = Panel("Add a device") {
     val context = LocalContext.current
     // Saveable: the scanner is another activity, and this one may be
     // rebuilt behind it.
     var npub by rememberSaveable { mutableStateOf("") }
+    var nickname by rememberSaveable { mutableStateOf("") }
     var addr by rememberSaveable { mutableStateOf("") }
     var problem by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -73,21 +79,22 @@ fun AddDevicePanel(onAdd: (npub: String, addr: String) -> String?) = Panel("Add 
             )
         }
     }
+    NicknameField(nickname, { freeName(npub.trim(), it) }) { nickname = it; problem = null }
     Field("Address, host:port (optional)", addr) { addr = it; problem = null }
     Quiet("Only if you know it. Without one, the device is found nearby, by the address it publishes, or through the mesh.")
     problem?.let { Text(it, color = Look.red, fontSize = 13.sp) }
     Button(
         onClick = {
-            problem = onAdd(npub, addr)
-            if (problem == null) { npub = ""; addr = "" }
+            problem = onAdd(npub, addr, Nickname.make(nickname).orEmpty())
+            if (problem == null) { npub = ""; nickname = ""; addr = "" }
         },
-        enabled = npub.isNotBlank(),
+        enabled = npub.isNotBlank() && (nickname.isBlank() || Nickname.make(nickname) != null),
         colors = ButtonDefaults.buttonColors(containerColor = Look.cyan, contentColor = Look.page),
         modifier = Modifier.fillMaxWidth(),
     ) { Text("Add") }
     Quiet("It can then open connections to apps on this phone while the VPN is on. Remove it to stop that.")
     Quiet("Nobody has to accept. For a direct link to a device behind a home router, add this phone there too.")
-    Quiet("A device added without an address restarts the node, which drops its links for a few seconds.")
+    Quiet("A device added with a nickname, or without an address, restarts the node, which drops its links for a few seconds.")
 }
 
 /** The scanner's own activity, upright: the library's is landscape only
@@ -102,8 +109,9 @@ private fun SmallButton(label: String, modifier: Modifier, onClick: () -> Unit) 
         modifier = modifier,
     ) { Text(label, maxLines = 1) }
 
+/** One line of text, in the app's look. */
 @Composable
-private fun Field(label: String, value: String, onChange: (String) -> Unit) {
+fun Field(label: String, value: String, onChange: (String) -> Unit) {
     OutlinedTextField(
         value = value,
         onValueChange = onChange,

@@ -80,13 +80,23 @@ object Node {
     }
 
     /**
-     * Add a device by its npub, and its address if [addr] is not blank. Null,
-     * or why it was refused. A running node only learns of an npub without an
-     * address when it starts, so that restarts it.
+     * Add a device by its npub, and its address and nickname if they are not
+     * blank. Null, or why it was refused. A running node only learns of an
+     * npub without an address, and of a nickname, when it starts, so those
+     * restart it.
      */
-    fun addPeer(context: Context, npub: String, addr: String): String? {
-        val refused = FipsNative.addPeer(npub, addr)
-        if (refused == null && addr.isBlank()) restart(context)
+    fun addPeer(context: Context, npub: String, addr: String, name: String): String? {
+        val refused = FipsNative.addPeer(npub, addr, name)
+        if (refused == null && (addr.isBlank() || name.isNotBlank())) restart(context)
+        refresh()
+        return refused
+    }
+
+    /** Give a device another nickname, or none if [name] is blank. Null, or
+     *  why it was refused. */
+    fun renamePeer(context: Context, npub: String, name: String): String? {
+        val refused = FipsNative.renamePeer(npub, name)
+        if (refused == null) restart(context)
         refresh()
         return refused
     }

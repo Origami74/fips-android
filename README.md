@@ -29,6 +29,9 @@ so the app doesn't depend on Myco. The look follows the FIPS Node apps
   router that publishes `udp:nat` links directly only if it lists this phone
   too, which is FIPS's own rule. An address (`host:port`) can still be given, and is dialled at
   every start. The phone itself never publishes where it is.
+- **Nicknames.** Give a device you add one, and `homelab.fips` opens it from
+  any app on the phone while the VPN is on. It is FIPS's own peer alias: kept
+  on this phone, seen by nobody else. A name already taken gets a number.
 - **Lets the devices you add connect to it.** While the VPN is on, they can
   open connections to apps on the phone. Everyone else on the mesh, the public
   nodes included, can only answer. Removing a device cuts it off at once.
@@ -45,6 +48,7 @@ so the app doesn't depend on Myco. The look follows the FIPS Node apps
   - `src/core.rs` — the node's lifecycle, its status, and the share hub.
   - `src/config.rs` — the node's transports and saved peers.
   - `src/bootstrap.rs` — the recommended public nodes.
+  - `src/nickname.rs` — the nicknames of saved peers.
   - `src/lanes.rs` — each lane's ports and transport instances.
   - `src/platform_peers.rs` — found peers handed to the node over its control
     socket.

@@ -14,7 +14,12 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
@@ -30,7 +35,9 @@ import org.fips.node.NodeStatus
 @Composable
 fun PeersScreen(
     status: NodeStatus,
-    onAdd: (npub: String, addr: String) -> String?,
+    freeName: (npub: String, name: String) -> String?,
+    onAdd: (npub: String, addr: String, name: String) -> String?,
+    onRename: (npub: String, name: String) -> String?,
     onRemove: (npub: String) -> Unit,
     onBack: () -> Unit,
 ) = Page("Peers", onBack) {
@@ -40,7 +47,7 @@ fun PeersScreen(
             status.peers.isEmpty() -> Quiet(status.peersError?.let { "Can't read peers yet: $it" } ?: "No peers yet. Nodes on this Wi-Fi are found by themselves.")
             else -> status.peers.sortedByDescending { it.connected }.forEachIndexed { i, p ->
                 if (i > 0) androidx.compose.material3.HorizontalDivider(color = Look.border, thickness = 0.5.dp)
-                PeerRow(p, status.bootstrap.firstOrNull { it.second == p.npub }?.first ?: p.name.takeIf { it.isNotEmpty() && !it.startsWith("npub") })
+                PeerRow(p, status.nameOf(p))
             }
         }
     }
@@ -57,14 +64,22 @@ fun PeersScreen(
         }
     }
 
+    var renaming by rememberSaveable { mutableStateOf<String?>(null) }
+    status.savedPeers.firstOrNull { it.npub == renaming }?.let { p ->
+        NicknameDialog(p, { freeName(p.npub, it) }, { onRename(p.npub, it) }) { renaming = null }
+    }
     Panel("Added by hand") {
         if (status.savedPeers.isEmpty()) Quiet("None. Add a device of yours by its npub.")
         status.savedPeers.forEach { p ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(NodeStatus.short(p.npub), color = Look.text, fontFamily = Look.mono, fontSize = 13.sp)
+                    p.alias?.let { Text("$it.fips", color = Look.text, fontSize = 15.sp) }
+                    Text(NodeStatus.short(p.npub), color = if (p.alias == null) Look.text else Look.textQuiet, fontFamily = Look.mono, fontSize = 13.sp)
                     Text(p.addr ?: "Found by its npub", color = Look.textQuiet, fontSize = 12.sp)
                     if (!p.device) Text("Can't connect to this phone", color = Look.textQuiet, fontSize = 12.sp)
+                }
+                TextButton(onClick = { renaming = p.npub }) {
+                    Text(if (p.alias == null) "Nickname" else "Rename", color = Look.cyan, fontSize = 13.sp)
                 }
                 IconButton(onClick = { onRemove(p.npub) }) {
                     Icon(Glyphs.Close, contentDescription = "Remove", tint = Look.textQuiet, modifier = Modifier.size(18.dp))
@@ -73,7 +88,7 @@ fun PeersScreen(
         }
     }
 
-    AddDevicePanel(onAdd)
+    AddDevicePanel(freeName, onAdd)
 }
 
 /**

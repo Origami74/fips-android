@@ -103,7 +103,9 @@ class MainActivity : ComponentActivity() {
                 when (page) {
                     "peers" -> PeersScreen(
                         status = status,
-                        onAdd = { npub, addr -> Node.addPeer(this, npub, addr) },
+                        freeName = FipsNative::freeName,
+                        onAdd = { npub, addr, name -> Node.addPeer(this, npub, addr, name) },
+                        onRename = { npub, name -> Node.renamePeer(this, npub, name) },
                         onRemove = { FipsNative.removePeer(it); Node.refresh() },
                         onBack = { page = "home" },
                     )

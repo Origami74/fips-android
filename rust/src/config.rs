@@ -49,19 +49,25 @@ pub struct SavedPeer {
     /// It may open connections to this phone. False for a public node, and
     /// for a peer saved before adding one meant that.
     pub device: bool,
+    /// The name it goes by on this phone, see [`crate::nickname`].
+    pub alias: Option<String>,
 }
 
 impl SavedPeer {
     /// Its entry in the node's `peers`. Built through serde, so fields fips
     /// adds later keep their defaults.
     fn config(&self) -> serde_json::Result<fips::config::PeerConfig> {
-        serde_json::from_value(match &self.addr {
+        let mut row = match &self.addr {
             Some(addr) => json!({
                 "npub": self.npub,
                 "addresses": [{"transport": lane_for(addr), "addr": addr}],
             }),
             None => json!({"npub": self.npub, "via_nostr": true}),
-        })
+        };
+        if let Some(alias) = &self.alias {
+            row["alias"] = json!(alias);
+        }
+        serde_json::from_value(row)
     }
 }
 
@@ -110,6 +116,7 @@ pub fn check_peer(npub: &str, addr: &str) -> Result<SavedPeer, String> {
             npub,
             addr: None,
             device: true,
+            alias: None,
         });
     }
     let port_ok = addr
@@ -124,6 +131,7 @@ pub fn check_peer(npub: &str, addr: &str) -> Result<SavedPeer, String> {
         npub,
         addr: Some(addr),
         device: !public,
+        alias: None,
     })
 }
 
@@ -148,6 +156,7 @@ pub fn load_peers(data_dir: &Path) -> Vec<SavedPeer> {
                 npub,
                 addr: row.get("addr").and_then(Value::as_str).map(str::to_string),
                 device,
+                alias: row.get("alias").and_then(Value::as_str).map(str::to_string),
             })
         })
         .collect()
@@ -157,7 +166,7 @@ pub fn load_peers(data_dir: &Path) -> Vec<SavedPeer> {
 pub fn save_peers(data_dir: &Path, peers: &[SavedPeer]) -> std::io::Result<()> {
     let rows: Vec<Value> = peers
         .iter()
-        .map(|p| json!({"npub": p.npub, "addr": p.addr, "device": p.device}))
+        .map(|p| json!({"npub": p.npub, "addr": p.addr, "device": p.device, "alias": p.alias}))
         .collect();
     let path = data_dir.join(PEERS_FILE);
     let tmp = path.with_extension("tmp");
@@ -311,7 +320,8 @@ mod tests {
             SavedPeer {
                 npub: npub.clone(),
                 addr: None,
-                device: true
+                device: true,
+                alias: None
             }
         );
         save_peers(dir.path(), std::slice::from_ref(&peer)).unwrap();
@@ -323,6 +333,24 @@ mod tests {
         assert!(entry.via_nostr && entry.addresses.is_empty());
         assert!(entry.is_auto_connect());
         config.validate().expect("fips accepts the config");
+    }
+
+    /// A nickname is fips's alias, read back from its own name table.
+    #[test]
+    fn a_nickname_is_a_name_the_node_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut peers = Vec::new();
+        for (alias, addr) in [("homelab", ""), ("Laptop", "203.0.113.7:2121")] {
+            let mut peer = check_peer(&fips::Identity::generate().npub(), addr).unwrap();
+            peer.alias = Some(alias.into());
+            peers.push(peer);
+        }
+        save_peers(dir.path(), &peers).unwrap();
+        assert_eq!(load_peers(dir.path()), peers);
+        let node = build_node(dir.path()).unwrap();
+        let names = fips::hosts::HostMap::from_peer_configs(&node.config().peers);
+        assert_eq!(names.lookup_npub("homelab"), Some(&*peers[0].npub));
+        assert_eq!(names.lookup_npub("laptop"), Some(&*peers[1].npub));
     }
 
     #[test]
@@ -358,7 +386,8 @@ mod tests {
             [SavedPeer {
                 npub,
                 addr: Some("203.0.113.7:2121".into()),
-                device: false
+                device: false,
+                alias: None
             }]
         );
     }

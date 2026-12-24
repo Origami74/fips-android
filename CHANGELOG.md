@@ -21,6 +21,8 @@ The first release.
 - **Devices added by npub**, typed, pasted or scanned from a QR code. FIPS finds
   the device by the address it publishes on Nostr, nearby, or through the mesh.
   An address (`host:port`) is optional, and dialled at every start.
+- **Nicknames for devices you add.** `homelab.fips` reaches the device from this
+  phone. The nickname stays on the phone, and a name already taken gets a number.
 - **Devices you add can open connections to the phone** while the VPN is on.
   Nobody else can, the public nodes included. Peers saved by an earlier build
   are not let in until they are added again.

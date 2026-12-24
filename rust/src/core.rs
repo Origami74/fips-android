@@ -36,6 +36,7 @@ use fips_host::tun::{Bridge, NoHooks, Pump};
 use fips_host::LocalIdentity;
 
 use crate::config::{self, SavedPeer};
+use crate::nickname;
 
 /// How often the status cache asks the node for its peers.
 const STATUS_EVERY: Duration = Duration::from_secs(2);
@@ -424,12 +425,21 @@ impl Core {
     /// start on: a running fips has no call that adds one (`connect` needs
     /// an address), so the app restarts it. Its connections to this phone
     /// pass the VPN's firewall at once.
-    pub fn add_peer(&mut self, npub: &str, addr: &str) -> Result<(), String> {
-        let peer = config::check_peer(npub, addr)?;
+    ///
+    /// `name` is its nickname, numbered if another device has it, and works
+    /// from the next start on too. Empty: none, or the one it had.
+    pub fn add_peer(&mut self, npub: &str, addr: &str, name: &str) -> Result<(), String> {
+        let mut peer = config::check_peer(npub, addr)?;
         if peer.npub == self.me.npub() {
             return Err("this is this phone's own npub".into());
         }
         let mut peers = config::load_peers(&self.data_dir);
+        peer.alias = if name.trim().is_empty() {
+            let old = peers.iter().find(|p| p.npub == peer.npub);
+            old.and_then(|p| p.alias.clone())
+        } else {
+            Some(nickname::free(&peers, &peer.npub, name)?)
+        };
         peers.retain(|p| p.npub != peer.npub);
         peers.push(peer.clone());
         self.save_peers(&peers)?;
@@ -437,6 +447,25 @@ impl Core {
             self.dial(&peer);
         }
         Ok(())
+    }
+
+    /// Give a saved peer another nickname, or none if `name` is empty. Works
+    /// from the node's next start on.
+    pub fn rename_peer(&mut self, npub: &str, name: &str) -> Result<(), String> {
+        let mut peers = config::load_peers(&self.data_dir);
+        let alias = if name.trim().is_empty() {
+            None
+        } else {
+            Some(nickname::free(&peers, npub, name)?)
+        };
+        let peer = peers.iter_mut().find(|p| p.npub == npub);
+        peer.ok_or("this device is not saved any more")?.alias = alias;
+        self.save_peers(&peers)
+    }
+
+    /// The nickname the device `npub` would get for `name`.
+    pub fn free_name(&self, npub: &str, name: &str) -> Result<String, String> {
+        nickname::free(&config::load_peers(&self.data_dir), npub, name)
     }
 
     /// Forget a saved peer. Its connections to this phone are cut off now;
@@ -566,7 +595,7 @@ impl Core {
             .collect();
         let saved: Vec<Value> = config::load_peers(&self.data_dir)
             .iter()
-            .map(|p| json!({"npub": p.npub, "addr": p.addr, "device": p.device}))
+            .map(|p| json!({"npub": p.npub, "addr": p.addr, "device": p.device, "alias": p.alias}))
             .collect();
         let apps: Vec<Value> = self
             .clients
@@ -654,11 +683,11 @@ mod tests {
         let core = Core::new(dir.path()).unwrap();
         let mut core = core.lock().unwrap();
         let npub = fips::Identity::generate().npub();
-        core.add_peer(&npub, "").unwrap();
+        core.add_peer(&npub, "", "").unwrap();
         let status: Value = serde_json::from_str(&core.status_json()).unwrap();
         assert_eq!(
             status["saved_peers"],
-            json!([{"npub": npub, "addr": null, "device": true}])
+            json!([{"npub": npub, "addr": null, "device": true, "alias": null}])
         );
         assert!(
             core.rebuild,
@@ -672,9 +701,39 @@ mod tests {
         let core = Core::new(dir.path()).unwrap();
         let mut core = core.lock().unwrap();
         let own = core.identity().npub().to_string();
-        assert!(core.add_peer(&own, "").is_err());
-        assert!(core.add_peer(&own, "203.0.113.7:2121").is_err());
+        assert!(core.add_peer(&own, "", "").is_err());
+        assert!(core.add_peer(&own, "203.0.113.7:2121", "").is_err());
         assert!(config::load_peers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_nickname_is_numbered_kept_changed_and_taken_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(dir.path()).unwrap();
+        let mut core = core.lock().unwrap();
+        let (a, b) = (
+            fips::Identity::generate().npub(),
+            fips::Identity::generate().npub(),
+        );
+        let names = || -> Vec<Option<String>> {
+            let peers = config::load_peers(dir.path());
+            peers.into_iter().map(|p| p.alias).collect()
+        };
+        core.add_peer(&a, "", "homelab").unwrap();
+        assert_eq!(core.free_name(&b, "homelab").unwrap(), "homelab2");
+        core.add_peer(&b, "", "homelab").unwrap();
+        assert_eq!(names(), [Some("homelab".into()), Some("homelab2".into())]);
+        // Added again without a name, it keeps the one it had.
+        core.add_peer(&b, "203.0.113.7:2121", "").unwrap();
+        assert_eq!(names()[1].as_deref(), Some("homelab2"));
+
+        core.rename_peer(&a, "").unwrap();
+        core.rename_peer(&b, "homelab").unwrap();
+        assert_eq!(names(), [None, Some("homelab".into())]);
+        assert!(core.rename_peer(&a, "not a name").is_err());
+        core.remove_peer(&a).unwrap();
+        assert!(core.rename_peer(&a, "homelab").is_err());
+        assert_eq!(names(), [Some("homelab".into())]);
     }
 
     /// A panic inside `start`, caught the way the JNI `start` catches it,
