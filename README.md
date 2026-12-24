@@ -22,8 +22,19 @@ so the app doesn't depend on Myco. The look follows the FIPS Node apps
   - USB: a cable to a computer or phone (Android Open Accessory).
 
   All four speak Myco's lanes, so the two apps link with each other.
-- **Dials peers you add by hand**: an npub and a `host:port`, saved and
-  dialled at every start.
+- **Adds a device by its npub**, typed, pasted or scanned from a QR code. No
+  address needed: FIPS looks up the one the device publishes on Nostr, or a
+  radio or the local network finds it. A device that publishes nothing and isn't
+  nearby is reached through the mesh, without a direct link. One behind a home
+  router that publishes `udp:nat` links directly only if it lists this phone
+  too, which is FIPS's own rule. An address (`host:port`) can still be given, and is dialled at
+  every start. The phone itself never publishes where it is.
+- **Nicknames.** Give a device you add one, and `homelab.fips` opens it from
+  any app on the phone while the VPN is on. It is FIPS's own peer alias: kept
+  on this phone, seen by nobody else. A name already taken gets a number.
+- **Lets the devices you add connect to it.** While the VPN is on, they can
+  open connections to apps on the phone. Everyone else on the mesh, the public
+  nodes included, can only answer. Removing a device cuts it off at once.
 - **Shares the node with other apps**, two ways:
   - Over Binder (`org.fips.NODE`): each app gets a packet pipe and its own
     ports, and runs its own userspace TCP/IP stack on it.
@@ -37,6 +48,7 @@ so the app doesn't depend on Myco. The look follows the FIPS Node apps
   - `src/core.rs` — the node's lifecycle, its status, and the share hub.
   - `src/config.rs` — the node's transports and saved peers.
   - `src/bootstrap.rs` — the recommended public nodes.
+  - `src/nickname.rs` — the nicknames of saved peers.
   - `src/lanes.rs` — each lane's ports and transport instances.
   - `src/platform_peers.rs` — found peers handed to the node over its control
     socket.

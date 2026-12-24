@@ -18,7 +18,14 @@ The first release.
   network, Bluetooth LE, Wi-Fi Aware, and a USB cable.
 - **Public nodes.** Two of the FIPS project's recommended nodes, picked per
   phone, link it to the wider mesh.
-- **Peers added by hand**: an npub and a `host:port`, dialled at every start.
+- **Devices added by npub**, typed, pasted or scanned from a QR code. FIPS finds
+  the device by the address it publishes on Nostr, nearby, or through the mesh.
+  An address (`host:port`) is optional, and dialled at every start.
+- **Nicknames for devices you add.** `homelab.fips` reaches the device from this
+  phone. The nickname stays on the phone, and a name already taken gets a number.
+- **Devices you add can open connections to the phone** while the VPN is on.
+  Nobody else can, the public nodes included. Peers saved by an earlier build
+  are not let in until they are added again.
 - **Other apps can use the node**, with the user's permission, through the
   client library in `android/client`.
 - **A VPN for apps that don't know FIPS**, off by default.

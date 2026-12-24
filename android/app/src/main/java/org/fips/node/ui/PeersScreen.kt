@@ -11,17 +11,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.ui.draw.alpha
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,14 +28,16 @@ import androidx.compose.ui.unit.sp
 import org.fips.node.NodeStatus
 
 /**
- * Peers: who the node is linked to now, and the peers the user added by hand
- * (an npub and a `host:port`). Nodes on the same Wi-Fi are found by
- * themselves and need no adding.
+ * Peers: who the node is linked to now, and the devices the user added by
+ * hand (an npub, and a `host:port` if they know it). Nodes on the same Wi-Fi
+ * are found by themselves and need no adding.
  */
 @Composable
 fun PeersScreen(
     status: NodeStatus,
-    onAdd: (npub: String, addr: String) -> String?,
+    freeName: (npub: String, name: String) -> String?,
+    onAdd: (npub: String, addr: String, name: String) -> String?,
+    onRename: (npub: String, name: String) -> String?,
     onRemove: (npub: String) -> Unit,
     onBack: () -> Unit,
 ) = Page("Peers", onBack) {
@@ -48,7 +47,7 @@ fun PeersScreen(
             status.peers.isEmpty() -> Quiet(status.peersError?.let { "Can't read peers yet: $it" } ?: "No peers yet. Nodes on this Wi-Fi are found by themselves.")
             else -> status.peers.sortedByDescending { it.connected }.forEachIndexed { i, p ->
                 if (i > 0) androidx.compose.material3.HorizontalDivider(color = Look.border, thickness = 0.5.dp)
-                PeerRow(p, status.bootstrap.firstOrNull { it.second == p.npub }?.first ?: p.name.takeIf { it.isNotEmpty() && !it.startsWith("npub") })
+                PeerRow(p, status.nameOf(p))
             }
         }
     }
@@ -65,13 +64,22 @@ fun PeersScreen(
         }
     }
 
+    var renaming by rememberSaveable { mutableStateOf<String?>(null) }
+    status.savedPeers.firstOrNull { it.npub == renaming }?.let { p ->
+        NicknameDialog(p, { freeName(p.npub, it) }, { onRename(p.npub, it) }) { renaming = null }
+    }
     Panel("Added by hand") {
-        if (status.savedPeers.isEmpty()) Quiet("None. Add a node you know the address of, such as a public FIPS node.")
+        if (status.savedPeers.isEmpty()) Quiet("None. Add a device of yours by its npub.")
         status.savedPeers.forEach { p ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(NodeStatus.short(p.npub), color = Look.text, fontFamily = Look.mono, fontSize = 13.sp)
-                    Text(p.addr, color = Look.textQuiet, fontSize = 12.sp)
+                    p.alias?.let { Text("$it.fips", color = Look.text, fontSize = 15.sp) }
+                    Text(NodeStatus.short(p.npub), color = if (p.alias == null) Look.text else Look.textQuiet, fontFamily = Look.mono, fontSize = 13.sp)
+                    Text(p.addr ?: "Found by its npub", color = Look.textQuiet, fontSize = 12.sp)
+                    if (!p.device) Text("Can't connect to this phone", color = Look.textQuiet, fontSize = 12.sp)
+                }
+                TextButton(onClick = { renaming = p.npub }) {
+                    Text(if (p.alias == null) "Nickname" else "Rename", color = Look.cyan, fontSize = 13.sp)
                 }
                 IconButton(onClick = { onRemove(p.npub) }) {
                     Icon(Glyphs.Close, contentDescription = "Remove", tint = Look.textQuiet, modifier = Modifier.size(18.dp))
@@ -80,24 +88,7 @@ fun PeersScreen(
         }
     }
 
-    Panel("Add a peer") {
-        var npub by remember { mutableStateOf("") }
-        var addr by remember { mutableStateOf("") }
-        var problem by remember { mutableStateOf<String?>(null) }
-        Field("npub", npub) { npub = it; problem = null }
-        Field("Address (host:port)", addr) { addr = it; problem = null }
-        problem?.let { Text(it, color = Look.red, fontSize = 13.sp) }
-        Button(
-            onClick = {
-                problem = onAdd(npub, addr)
-                if (problem == null) { npub = ""; addr = "" }
-            },
-            enabled = npub.isNotBlank() && addr.isNotBlank(),
-            colors = ButtonDefaults.buttonColors(containerColor = Look.cyan, contentColor = Look.page),
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("Add") }
-        Quiet("Saved peers are dialled every time the node starts.")
-    }
+    AddDevicePanel(freeName, onAdd)
 }
 
 /**
@@ -198,23 +189,4 @@ private fun pathTitle(path: NodeStatus.Path): String = when (path.lane) {
     "aware" -> "Wi-Fi Aware"
     "lan" -> "LAN · UDP"
     else -> "Internet · ${path.transport.uppercase()}"
-}
-
-@Composable
-private fun Field(label: String, value: String, onChange: (String) -> Unit) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onChange,
-        label = { Text(label) },
-        singleLine = true,
-        textStyle = androidx.compose.ui.text.TextStyle(fontFamily = Look.mono, fontSize = 13.sp, color = Look.text),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = Look.cyan,
-            unfocusedBorderColor = Look.border,
-            focusedLabelColor = Look.cyan,
-            unfocusedLabelColor = Look.textQuiet,
-            cursorColor = Look.cyan,
-        ),
-        modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
-    )
 }

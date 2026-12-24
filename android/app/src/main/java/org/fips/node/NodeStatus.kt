@@ -65,7 +65,11 @@ data class NodeStatus(
         }
     }
 
-    data class SavedPeer(val npub: String, val addr: String)
+    /** A device the user added. [addr] is null when they gave only its npub.
+     *  [device] is false for one that may not open connections to this phone:
+     *  a public node, or one saved before adding meant that. [alias] is its
+     *  nickname. */
+    data class SavedPeer(val npub: String, val addr: String?, val device: Boolean, val alias: String? = null)
 
     data class App(val uid: Int, val sinceS: Long)
 
@@ -74,6 +78,12 @@ data class NodeStatus(
 
     /** The fastest connected peer, by round trip. */
     val bestPeer: Peer? get() = peers.filter { it.connected && it.srttMs != null }.minByOrNull { it.srttMs!! }
+
+    /** What to call a linked peer: the nickname the user gave it, a public
+     *  node's name, or fips's own label. Null when that is only its npub. */
+    fun nameOf(p: Peer): String? = savedPeers.firstOrNull { it.npub == p.npub }?.alias
+        ?: bootstrap.firstOrNull { it.second == p.npub }?.first
+        ?: p.name.takeIf { it.isNotEmpty() && !it.startsWith("npub") }
 
     companion object {
         fun parse(json: String): NodeStatus = runCatching {
@@ -124,7 +134,7 @@ data class NodeStatus(
                 savedPeers = o.optJSONArray("saved_peers")?.let { a ->
                     List(a.length()) { i ->
                         val p = a.getJSONObject(i)
-                        SavedPeer(p.optString("npub"), p.optString("addr"))
+                        SavedPeer(p.optString("npub"), p.optStringOrNull("addr"), p.optBoolean("device"), p.optStringOrNull("alias"))
                     }
                 } ?: emptyList(),
                 bootstrap = o.optJSONArray("bootstrap")?.let { a ->

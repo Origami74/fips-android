@@ -137,7 +137,7 @@ now done fips2go's way in fips-host (below).
 What `fips_host::tun` does now:
 
 - **Firewall:** new inbound TCP/UDP is denied unless its port is on the
-  allowlist (empty by default). Replies to flows an app opened pass, keyed by
+  allowlist or it comes from an allowed peer (both empty by default). Replies to flows an app opened pass, keyed by
   protocol, local and remote address and port. Flows idle out after 600 s
   (TCP) or 180 s (UDP, pings); the table holds 4096, then evicts the stalest.
   ICMPv6 echo requests pass; echo replies only for pings an app sent; errors

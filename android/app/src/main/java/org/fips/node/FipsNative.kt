@@ -37,8 +37,19 @@ object FipsNative {
 
     external fun detach(uid: Int)
 
-    /** Save and dial a peer. Null, or why it was refused. */
-    external fun addPeer(npub: String, addr: String): String?
+    /** Save a peer. With an address it is dialled now; with an empty one the
+     *  node looks it up from its next start on ([Node.addPeer] sees to that).
+     *  The same goes for [name], its nickname, if not empty. Null, or why it
+     *  was refused. */
+    external fun addPeer(npub: String, addr: String, name: String): String?
+
+    /** Change a saved peer's nickname; empty takes it away. Null, or why it
+     *  was refused. */
+    external fun renamePeer(npub: String, name: String): String?
+
+    /** The nickname [npub] would get for [name]: numbered if another has it.
+     *  Null when it is no name. */
+    external fun freeName(npub: String, name: String): String?
 
     external fun removePeer(npub: String)
 

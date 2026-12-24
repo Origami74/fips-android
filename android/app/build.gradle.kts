@@ -107,6 +107,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     // Whether any of the app is on screen, for the Bluetooth scan rate.
     implementation("androidx.lifecycle:lifecycle-process:2.8.7")
+    // The QR scanner: runs on the phone, with no Google Play services.
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     testImplementation("junit:junit:4.13.2")
     // The real org.json for JVM unit tests: android.jar's is stubs only.
     testImplementation("org.json:json:20250517")

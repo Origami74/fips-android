@@ -30,6 +30,7 @@ pub mod core;
 mod guard;
 pub mod identity;
 pub mod lanes;
+mod nickname;
 mod node_hooks;
 pub mod platform_peers;
 mod udp_fd_bridge;

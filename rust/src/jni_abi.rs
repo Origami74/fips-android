@@ -212,18 +212,21 @@ pub extern "system" fn Java_org_fips_node_FipsNative_detach(
     })
 }
 
-/// Add a peer the user typed. Null on success, or why not.
+/// Add a peer the user typed, with a nickname or an empty one. Null on
+/// success, or why not.
 #[no_mangle]
 pub extern "system" fn Java_org_fips_node_FipsNative_addPeer(
     mut env: JNIEnv,
     _class: JClass,
     npub: JString,
     addr: JString,
+    name: JString,
 ) -> jstring {
     let failed = core_guarded("addPeer", Some("internal error".into()), || {
         let npub = get_string(&mut env, &npub);
         let addr = get_string(&mut env, &addr);
-        match with_core(|c| c.add_peer(&npub, &addr)) {
+        let name = get_string(&mut env, &name);
+        match with_core(|c| c.add_peer(&npub, &addr, &name)) {
             Some(Ok(())) => None,
             Some(Err(e)) => Some(e),
             None => Some("not set up".into()),
@@ -232,6 +235,50 @@ pub extern "system" fn Java_org_fips_node_FipsNative_addPeer(
     match failed {
         None => std::ptr::null_mut(),
         Some(e) => jstr(&mut env, e),
+    }
+}
+
+/// Change a saved peer's nickname, or take it away with an empty one. Null
+/// on success, or why not.
+#[no_mangle]
+pub extern "system" fn Java_org_fips_node_FipsNative_renamePeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    npub: JString,
+    name: JString,
+) -> jstring {
+    let failed = core_guarded("renamePeer", Some("internal error".into()), || {
+        let npub = get_string(&mut env, &npub);
+        let name = get_string(&mut env, &name);
+        match with_core(|c| c.rename_peer(&npub, &name)) {
+            Some(Ok(())) => None,
+            Some(Err(e)) => Some(e),
+            None => Some("not set up".into()),
+        }
+    });
+    match failed {
+        None => std::ptr::null_mut(),
+        Some(e) => jstr(&mut env, e),
+    }
+}
+
+/// The nickname a peer would get for this one, which another may have. Null
+/// when it is no name.
+#[no_mangle]
+pub extern "system" fn Java_org_fips_node_FipsNative_freeName(
+    mut env: JNIEnv,
+    _class: JClass,
+    npub: JString,
+    name: JString,
+) -> jstring {
+    let free = guarded("freeName", None, || {
+        let npub = get_string(&mut env, &npub);
+        let name = get_string(&mut env, &name);
+        with_core(|c| c.free_name(&npub, &name).ok()).flatten()
+    });
+    match free {
+        None => std::ptr::null_mut(),
+        Some(name) => jstr(&mut env, name),
     }
 }
 
