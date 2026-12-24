@@ -22,8 +22,13 @@ so the app doesn't depend on Myco. The look follows the FIPS Node apps
   - USB: a cable to a computer or phone (Android Open Accessory).
 
   All four speak Myco's lanes, so the two apps link with each other.
-- **Dials peers you add by hand**: an npub and a `host:port`, saved and
-  dialled at every start.
+- **Adds a device by its npub**, typed, pasted or scanned from a QR code. No
+  address needed: FIPS looks up the one the device publishes on Nostr, or a
+  radio or the local network finds it. A device that publishes nothing and isn't
+  nearby is reached through the mesh, without a direct link. One behind a home
+  router that publishes `udp:nat` links directly only if it lists this phone
+  too, which is FIPS's own rule. An address (`host:port`) can still be given, and is dialled at
+  every start. The phone itself never publishes where it is.
 - **Shares the node with other apps**, two ways:
   - Over Binder (`org.fips.NODE`): each app gets a packet pipe and its own
     ports, and runs its own userspace TCP/IP stack on it.

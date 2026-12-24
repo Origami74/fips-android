@@ -122,8 +122,9 @@ pub struct Core {
     /// Wakes the node's network-change detector. It belongs to one node,
     /// so it is taken again from every node built (see [`Core::set_node`]).
     netmon: fips::NetmonTrigger,
-    /// Set after a caught panic: a node built before it isn't trusted, so
-    /// the next start builds a fresh one.
+    /// The next start builds a fresh node: set after a caught panic, since a
+    /// node built before it isn't trusted, and when the saved peers change
+    /// under a node built but not started.
     rebuild: bool,
     /// Tests: panic in `start` after the node is built, before it runs.
     #[cfg(test)]
@@ -408,13 +409,19 @@ impl Core {
         }
     }
 
-    /// Add a peer the user typed, save it, and dial it now if the node is up.
+    /// Add a peer the user typed and save it. With an address it is dialled
+    /// now if the node is up. Without one the node looks it up from its next
+    /// start on: a running fips has no call that adds one (`connect` needs
+    /// an address), so the app restarts it.
     pub fn add_peer(&mut self, npub: &str, addr: &str) -> Result<(), String> {
         let peer = config::check_peer(npub, addr)?;
+        if peer.npub == self.me.npub() {
+            return Err("this is this phone's own npub".into());
+        }
         let mut peers = config::load_peers(&self.data_dir);
         peers.retain(|p| p.npub != peer.npub);
         peers.push(peer.clone());
-        config::save_peers(&self.data_dir, &peers).map_err(|e| e.to_string())?;
+        self.save_peers(&peers)?;
         if self.host.is_running() {
             self.dial(&peer);
         }
@@ -425,7 +432,14 @@ impl Core {
     pub fn remove_peer(&mut self, npub: &str) -> Result<(), String> {
         let mut peers = config::load_peers(&self.data_dir);
         peers.retain(|p| p.npub != npub);
-        config::save_peers(&self.data_dir, &peers).map_err(|e| e.to_string())
+        self.save_peers(&peers)
+    }
+
+    fn save_peers(&mut self, peers: &[SavedPeer]) -> Result<(), String> {
+        config::save_peers(&self.data_dir, peers).map_err(|e| e.to_string())?;
+        // A node waiting for its start was built with the old list.
+        self.rebuild |= self.host.has_node();
+        Ok(())
     }
 
     /// Close every USB link without unplugging: the USB switch went off.
@@ -483,14 +497,17 @@ impl Core {
     }
 
     fn dial(&self, peer: &SavedPeer) {
+        let Some(addr) = peer.addr.clone() else {
+            return;
+        };
         let control = self.control.clone();
-        let peer = peer.clone();
+        let npub = peer.npub.clone();
         self.rt.spawn(async move {
             if let Err(e) = control
-                .connect_peer(&peer.npub, &peer.addr, &peer.transport())
+                .connect_peer(&npub, &addr, &config::lane_for(&addr))
                 .await
             {
-                tracing::warn!(npub = %peer.npub, error = %e, "dialling an added peer failed");
+                tracing::warn!(%npub, error = %e, "dialling an added peer failed");
             }
         });
     }
@@ -614,6 +631,34 @@ mod tests {
         core.set_aware_data_paths(8);
         let status: Value = serde_json::from_str(&core.status_json()).unwrap();
         assert_eq!(status["aware_slots"], 8);
+    }
+
+    /// `Core::new` builds the first node, so a peer added before the first
+    /// start is not in it: the start has to build another.
+    #[test]
+    fn a_peer_added_before_the_first_start_is_in_the_node_that_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(dir.path()).unwrap();
+        let mut core = core.lock().unwrap();
+        let npub = fips::Identity::generate().npub();
+        core.add_peer(&npub, "").unwrap();
+        let status: Value = serde_json::from_str(&core.status_json()).unwrap();
+        assert_eq!(status["saved_peers"], json!([{"npub": npub, "addr": null}]));
+        assert!(
+            core.rebuild,
+            "the next start must build a node with the peer"
+        );
+    }
+
+    #[test]
+    fn this_phone_is_not_added_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(dir.path()).unwrap();
+        let mut core = core.lock().unwrap();
+        let own = core.identity().npub().to_string();
+        assert!(core.add_peer(&own, "").is_err());
+        assert!(core.add_peer(&own, "203.0.113.7:2121").is_err());
+        assert!(config::load_peers(dir.path()).is_empty());
     }
 
     /// A panic inside `start`, caught the way the JNI `start` catches it,

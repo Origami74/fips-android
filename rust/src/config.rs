@@ -38,23 +38,33 @@ const PEERS_FILE: &str = "peers.json";
 /// Cap on the redial backoff for a lost peer, in seconds (fips: 300).
 const PHONE_MAX_BACKOFF_SECS: u64 = 30;
 
-/// A peer the user added: its npub and one `host:port`.
+/// A peer the user added: its npub and, when they know one, a `host:port`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedPeer {
     pub npub: String,
-    pub addr: String,
+    /// `None`: fips looks the address up in the peer's Nostr advert. A peer
+    /// that publishes none is linked when a radio or the LAN finds it, and
+    /// reached through the mesh until then.
+    pub addr: Option<String>,
 }
 
 impl SavedPeer {
-    /// The lane a dial to this address goes out on: the LAN lane for
-    /// link-local and private addresses, the internet lane for the rest
-    /// (and for host names, which are resolved on the internet).
-    pub fn transport(&self) -> String {
-        lane_for(&self.addr)
+    /// Its entry in the node's `peers`. Built through serde, so fields fips
+    /// adds later keep their defaults.
+    fn config(&self) -> serde_json::Result<fips::config::PeerConfig> {
+        serde_json::from_value(match &self.addr {
+            Some(addr) => json!({
+                "npub": self.npub,
+                "addresses": [{"transport": lane_for(addr), "addr": addr}],
+            }),
+            None => json!({"npub": self.npub, "via_nostr": true}),
+        })
     }
 }
 
-/// `udp/lan` or `udp/public`, for a `host:port`.
+/// The lane a dial to a `host:port` goes out on: `udp/lan` for link-local
+/// and private addresses, `udp/public` for the rest (and for host names,
+/// which are resolved on the internet).
 pub fn lane_for(addr: &str) -> String {
     let local = match addr.parse::<SocketAddr>() {
         Ok(sa) => is_local(sa.ip()),
@@ -79,12 +89,20 @@ fn is_local(ip: IpAddr) -> bool {
     }
 }
 
-/// Check a peer the user typed: an npub and a `host:port`.
+/// Check a peer the user typed: an npub, and a `host:port` or nothing.
 pub fn check_peer(npub: &str, addr: &str) -> Result<SavedPeer, String> {
     let npub = npub.trim().to_lowercase();
     let addr = addr.trim().to_string();
     if fips_host::LocalIdentity::from_npub(&npub).is_none() {
         return Err("not an npub".into());
+    }
+    if addr.is_empty() {
+        // The phone picks which public nodes it links to; it is not one of
+        // the user's devices.
+        if crate::bootstrap::RECOMMENDED.iter().any(|r| r.npub == npub) {
+            return Err("this is a public node, not a device of yours".into());
+        }
+        return Ok(SavedPeer { npub, addr: None });
     }
     let port_ok = addr
         .rsplit_once(':')
@@ -94,7 +112,10 @@ pub fn check_peer(npub: &str, addr: &str) -> Result<SavedPeer, String> {
     if !port_ok {
         return Err("the address needs a host and a port, like 203.0.113.7:2121".into());
     }
-    Ok(SavedPeer { npub, addr })
+    Ok(SavedPeer {
+        npub,
+        addr: Some(addr),
+    })
 }
 
 /// The peers the user added, in the order added.
@@ -110,7 +131,7 @@ pub fn load_peers(data_dir: &Path) -> Vec<SavedPeer> {
         .filter_map(|row| {
             Some(SavedPeer {
                 npub: row.get("npub")?.as_str()?.to_string(),
-                addr: row.get("addr")?.as_str()?.to_string(),
+                addr: row.get("addr").and_then(Value::as_str).map(str::to_string),
             })
         })
         .collect()
@@ -200,8 +221,9 @@ pub fn build_node(data_dir: &Path) -> anyhow::Result<fips::Node> {
         ..Default::default()
     });
 
-    // Nostr is used only to read the bootstrap nodes' adverts. This phone
-    // never advertises itself: a public advert would publish its IP address.
+    // Nostr is used only to read the adverts of the bootstrap nodes and of
+    // peers added without an address. This phone never advertises itself: a
+    // public advert would publish its IP address.
     // `configured_only` keeps advert-derived dials to the peers named below.
     let nostr = &mut config.node.rendezvous.nostr;
     nostr.enabled = true;
@@ -228,12 +250,7 @@ pub fn build_node(data_dir: &Path) -> anyhow::Result<fips::Node> {
         if config.peers.iter().any(|p| p.npub == peer.npub) {
             continue;
         }
-        // Through serde, so fields fips adds later keep their defaults.
-        let row = json!({
-            "npub": peer.npub,
-            "addresses": [{"transport": peer.transport(), "addr": peer.addr}],
-        });
-        match serde_json::from_value::<fips::config::PeerConfig>(row) {
+        match peer.config() {
             Ok(pc) => config.peers.push(pc),
             Err(e) => tracing::warn!(npub = %peer.npub, error = %e, "skipping a saved peer"),
         }
@@ -263,6 +280,52 @@ mod tests {
         assert!(check_peer(&npub, "203.0.113.7").is_err());
         assert!(check_peer(&npub, ":2121").is_err());
         assert!(check_peer("npub1nope", "203.0.113.7:2121").is_err());
+        assert!(check_peer("npub1nope", "").is_err());
+    }
+
+    /// An npub alone: fips finds the address in the peer's advert, as it
+    /// does for the bootstrap nodes, and dials it by itself.
+    #[test]
+    fn a_peer_added_by_npub_alone_is_looked_up_on_nostr() {
+        let dir = tempfile::tempdir().unwrap();
+        let npub = fips::Identity::generate().npub();
+        let peer = check_peer(&format!(" {} ", npub.to_uppercase()), " ").unwrap();
+        assert_eq!(
+            peer,
+            SavedPeer {
+                npub: npub.clone(),
+                addr: None
+            }
+        );
+        save_peers(dir.path(), std::slice::from_ref(&peer)).unwrap();
+        assert_eq!(load_peers(dir.path()), [peer]);
+
+        let node = build_node(dir.path()).unwrap();
+        let config = node.config();
+        let entry = config.peers.iter().find(|p| p.npub == npub).unwrap();
+        assert!(entry.via_nostr && entry.addresses.is_empty());
+        assert!(entry.is_auto_connect());
+        config.validate().expect("fips accepts the config");
+    }
+
+    #[test]
+    fn a_public_node_is_not_added_as_a_device() {
+        for r in crate::bootstrap::RECOMMENDED {
+            assert!(check_peer(r.npub, "").is_err(), "{}", r.name);
+        }
+    }
+
+    /// A peers.json from before the address was optional.
+    #[test]
+    fn a_peer_saved_with_an_address_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let npub = fips::Identity::generate().npub();
+        let old = json!([{"npub": npub, "addr": "203.0.113.7:2121"}]);
+        std::fs::write(dir.path().join(PEERS_FILE), old.to_string()).unwrap();
+        assert_eq!(
+            load_peers(dir.path()),
+            [check_peer(&npub, "203.0.113.7:2121").unwrap()]
+        );
     }
 
     #[test]
@@ -302,7 +365,10 @@ mod tests {
         let npub = fips::Identity::generate().npub();
         save_peers(
             dir.path(),
-            &[check_peer(&npub, "203.0.113.7:2121").unwrap()],
+            &[
+                check_peer(&npub, "203.0.113.7:2121").unwrap(),
+                check_peer(&fips::Identity::generate().npub(), "").unwrap(),
+            ],
         )
         .unwrap();
         let node = build_node(dir.path()).unwrap();
