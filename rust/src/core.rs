@@ -71,6 +71,15 @@ fn radios() -> Value {
     Value::Null
 }
 
+/// Let the user's devices among `peers`, and only those, open connections to
+/// the apps on this phone.
+fn let_in(bridge: &Bridge, peers: &[SavedPeer]) {
+    let devices = peers.iter().filter(|p| p.device);
+    bridge
+        .firewall()
+        .set_allowed_peers(devices.filter_map(|p| Some(LocalIdentity::from_npub(&p.npub)?.addr())));
+}
+
 fn aware_slots(data_dir: &Path) -> u8 {
     crate::lanes::aware_udp_slots(crate::lanes::load_aware_slots(data_dir))
 }
@@ -122,8 +131,9 @@ pub struct Core {
     /// Wakes the node's network-change detector. It belongs to one node,
     /// so it is taken again from every node built (see [`Core::set_node`]).
     netmon: fips::NetmonTrigger,
-    /// Set after a caught panic: a node built before it isn't trusted, so
-    /// the next start builds a fresh one.
+    /// The next start builds a fresh node: set after a caught panic, since a
+    /// node built before it isn't trusted, and when the saved peers change
+    /// under a node built but not started.
     rebuild: bool,
     /// Tests: panic in `start` after the node is built, before it runs.
     #[cfg(test)]
@@ -152,6 +162,7 @@ impl Core {
         let netmon = node.netmon_trigger();
 
         let bridge = Bridge::new(NoHooks);
+        let_in(&bridge, &config::load_peers(data_dir));
         let mut host = NodeHost::new(Arc::new(crate::node_hooks::NodeHooks {
             bridge: bridge.clone(),
         }));
@@ -408,24 +419,40 @@ impl Core {
         }
     }
 
-    /// Add a peer the user typed, save it, and dial it now if the node is up.
+    /// Add a peer the user typed and save it. With an address it is dialled
+    /// now if the node is up. Without one the node looks it up from its next
+    /// start on: a running fips has no call that adds one (`connect` needs
+    /// an address), so the app restarts it. Its connections to this phone
+    /// pass the VPN's firewall at once.
     pub fn add_peer(&mut self, npub: &str, addr: &str) -> Result<(), String> {
         let peer = config::check_peer(npub, addr)?;
+        if peer.npub == self.me.npub() {
+            return Err("this is this phone's own npub".into());
+        }
         let mut peers = config::load_peers(&self.data_dir);
         peers.retain(|p| p.npub != peer.npub);
         peers.push(peer.clone());
-        config::save_peers(&self.data_dir, &peers).map_err(|e| e.to_string())?;
+        self.save_peers(&peers)?;
         if self.host.is_running() {
             self.dial(&peer);
         }
         Ok(())
     }
 
-    /// Forget a saved peer. Takes effect for dials at the next start.
+    /// Forget a saved peer. Its connections to this phone are cut off now;
+    /// for dials it takes effect at the next start.
     pub fn remove_peer(&mut self, npub: &str) -> Result<(), String> {
         let mut peers = config::load_peers(&self.data_dir);
         peers.retain(|p| p.npub != npub);
-        config::save_peers(&self.data_dir, &peers).map_err(|e| e.to_string())
+        self.save_peers(&peers)
+    }
+
+    fn save_peers(&mut self, peers: &[SavedPeer]) -> Result<(), String> {
+        config::save_peers(&self.data_dir, peers).map_err(|e| e.to_string())?;
+        let_in(&self.bridge, peers);
+        // A node waiting for its start was built with the old list.
+        self.rebuild |= self.host.has_node();
+        Ok(())
     }
 
     /// Close every USB link without unplugging: the USB switch went off.
@@ -483,14 +510,17 @@ impl Core {
     }
 
     fn dial(&self, peer: &SavedPeer) {
+        let Some(addr) = peer.addr.clone() else {
+            return;
+        };
         let control = self.control.clone();
-        let peer = peer.clone();
+        let npub = peer.npub.clone();
         self.rt.spawn(async move {
             if let Err(e) = control
-                .connect_peer(&peer.npub, &peer.addr, &peer.transport())
+                .connect_peer(&npub, &addr, &config::lane_for(&addr))
                 .await
             {
-                tracing::warn!(npub = %peer.npub, error = %e, "dialling an added peer failed");
+                tracing::warn!(%npub, error = %e, "dialling an added peer failed");
             }
         });
     }
@@ -536,7 +566,7 @@ impl Core {
             .collect();
         let saved: Vec<Value> = config::load_peers(&self.data_dir)
             .iter()
-            .map(|p| json!({"npub": p.npub, "addr": p.addr}))
+            .map(|p| json!({"npub": p.npub, "addr": p.addr, "device": p.device}))
             .collect();
         let apps: Vec<Value> = self
             .clients
@@ -614,6 +644,37 @@ mod tests {
         core.set_aware_data_paths(8);
         let status: Value = serde_json::from_str(&core.status_json()).unwrap();
         assert_eq!(status["aware_slots"], 8);
+    }
+
+    /// `Core::new` builds the first node, so a peer added before the first
+    /// start is not in it: the start has to build another.
+    #[test]
+    fn a_peer_added_before_the_first_start_is_in_the_node_that_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(dir.path()).unwrap();
+        let mut core = core.lock().unwrap();
+        let npub = fips::Identity::generate().npub();
+        core.add_peer(&npub, "").unwrap();
+        let status: Value = serde_json::from_str(&core.status_json()).unwrap();
+        assert_eq!(
+            status["saved_peers"],
+            json!([{"npub": npub, "addr": null, "device": true}])
+        );
+        assert!(
+            core.rebuild,
+            "the next start must build a node with the peer"
+        );
+    }
+
+    #[test]
+    fn this_phone_is_not_added_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(dir.path()).unwrap();
+        let mut core = core.lock().unwrap();
+        let own = core.identity().npub().to_string();
+        assert!(core.add_peer(&own, "").is_err());
+        assert!(core.add_peer(&own, "203.0.113.7:2121").is_err());
+        assert!(config::load_peers(dir.path()).is_empty());
     }
 
     /// A panic inside `start`, caught the way the JNI `start` catches it,

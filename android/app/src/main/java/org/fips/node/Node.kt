@@ -79,6 +79,18 @@ object Node {
         }.onFailure { Log.w("FipsNode", "node not started", it) }
     }
 
+    /**
+     * Add a device by its npub, and its address if [addr] is not blank. Null,
+     * or why it was refused. A running node only learns of an npub without an
+     * address when it starts, so that restarts it.
+     */
+    fun addPeer(context: Context, npub: String, addr: String): String? {
+        val refused = FipsNative.addPeer(npub, addr)
+        if (refused == null && addr.isBlank()) restart(context)
+        refresh()
+        return refused
+    }
+
     /** Stop and start the node again (it must be wanted on). */
     fun restart(context: Context) {
         if (!wantedOn(context)) return
